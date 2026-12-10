@@ -94,10 +94,13 @@ def test_reap_respects_qwen4_prefix_and_never_touches_longcat_sessions(tmp_path:
     now = 10_000.0
 
     def fake_runner(cmd: List[str], timeout: float, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess[str]:
-        if cmd[1] == "ls":
+        if cmd[1] == "sessions":
             return _cp(
                 0,
-                "[longcat-prod-01] A100 running\n[qwen4-idle-01] L4 running\n[qwen4-busy-02] H100 running\n",
+                "[colab] A new version of Colab CLI is available: 0.8.1\n"
+                "[longcat-prod-01] A100 running\n"
+                "[qwen4-idle-01] L4 running\n"
+                "[qwen4-busy-02] H100 running\n",
             )
         if cmd[1] == "status":
             return _cp(0, "running")

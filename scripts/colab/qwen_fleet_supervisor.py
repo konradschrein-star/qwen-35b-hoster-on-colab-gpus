@@ -488,20 +488,27 @@ class SubprocessColabExecutor:
 
     def list_sessions(self, account: ColabAccountProfile) -> List[str]:
         try:
-            res = self._runner([self.colab_bin, "ls"], 30.0, self._account_env(account))
+            res = self._runner([self.colab_bin, "sessions"], 30.0, self._account_env(account))
         except Exception as exc:
-            raise RuntimeError(redact_credentials(f"colab ls failed for {account.account_id}: {exc}")) from exc
+            raise RuntimeError(redact_credentials(f"colab sessions failed for {account.account_id}: {exc}")) from exc
         if res.returncode != 0:
             combined = f"{res.stdout or ''}\n{res.stderr or ''}"
             if "no active session" in combined.lower() or "no sessions" in combined.lower():
                 return []
             detail = redact_credentials((res.stderr or res.stdout or f"exit {res.returncode}").strip()[:240])
-            raise RuntimeError(f"colab ls returned {res.returncode} for {account.account_id}: {detail}")
-        return [
-            m.group("session")
-            for line in (res.stdout or "").splitlines()
-            if (m := COLAB_LS_LINE_RE.match(line)) is not None
-        ]
+            raise RuntimeError(f"colab sessions returned {res.returncode} for {account.account_id}: {detail}")
+        sessions: List[str] = []
+        seen: set[str] = set()
+        for line in (res.stdout or "").splitlines():
+            m = COLAB_LS_LINE_RE.match(line)
+            if not m:
+                continue
+            sid = m.group("session").strip()
+            if sid.lower() in ("colab", "error", "warning", "usage") or sid in seen:
+                continue
+            seen.add(sid)
+            sessions.append(sid)
+        return sessions
 
     def start_runtime(
         self,
@@ -550,7 +557,7 @@ class SubprocessColabExecutor:
     def get_active_assignments(self, account: ColabAccountProfile) -> Optional[int]:
         """Return total active Colab runtime assignments on this account (any workload)."""
         try:
-            res = self._runner([self.colab_bin, "status"], 20.0, self._account_env(account))
+            res = self._runner([self.colab_bin, "usage"], 20.0, self._account_env(account))
         except Exception:
             return None
         if res.returncode != 0:

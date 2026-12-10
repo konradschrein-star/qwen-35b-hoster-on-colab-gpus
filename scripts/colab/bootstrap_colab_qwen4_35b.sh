@@ -302,7 +302,8 @@ PY
       if [[ -n "${cudart_url}" ]]; then
         curl -fsSL --retry 3 "${cudart_url}" -o "${tmp_dir}/cudart.tar.gz" && tar -xzf "${tmp_dir}/cudart.tar.gz" -C "${tmp_dir}" || true
       fi
-      find "${tmp_dir}" -type f \( -name "llama-server" -o -name "llama-cli" -o -name "*.so" -o -name "*.so.*" \) -exec cp -a {} "${LLAMA_INSTALL_DIR}/" \;
+      find "${tmp_dir}" \( -type f -o -type l \) \( -name "llama-server" -o -name "llama-cli" -o -name "*.so" -o -name "*.so.*" \) -exec cp -a {} "${LLAMA_INSTALL_DIR}/" \;
+      ldconfig -n "${LLAMA_INSTALL_DIR}" 2>/dev/null || true
       chmod +x "${LLAMA_INSTALL_DIR}/llama-server" 2>/dev/null || true
     fi
     rm -rf "${tmp_dir}"
@@ -326,10 +327,11 @@ PY
   rm -rf "${src_dir}"
   git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "${src_dir}"
   cmake -S "${src_dir}" -B "${src_dir}/build" -G Ninja \
-    -DGGML_CUDA=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON -DCMAKE_BUILD_TYPE=Release
+    -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON -DCMAKE_BUILD_TYPE=Release
   cmake --build "${src_dir}/build" --target llama-server -j "$(nproc)"
   cp -a "${src_dir}/build/bin/llama-server" "${LLAMA_INSTALL_DIR}/llama-server"
-  find "${src_dir}/build/bin" -name "*.so*" -exec cp -a {} "${LLAMA_INSTALL_DIR}/" \; 2>/dev/null || true
+  find "${src_dir}/build/bin" \( -type f -o -type l \) -name "*.so*" -exec cp -a {} "${LLAMA_INSTALL_DIR}/" \; 2>/dev/null || true
+  ldconfig -n "${LLAMA_INSTALL_DIR}" 2>/dev/null || true
   rm -rf "${src_dir}"
   chmod +x "${server_bin}"
   ENGINE_BIN="${server_bin}"

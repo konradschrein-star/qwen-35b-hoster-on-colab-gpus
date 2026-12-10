@@ -199,3 +199,36 @@ def test_supervisor_skips_accounts_with_external_sessions_and_uses_worker_router
     assert "acct-busy-ls:busy_external_workload" in rep.budget_skipped_accounts
     assert "acct-busy-assign:busy_external_workload" in rep.budget_skipped_accounts
     assert (tmp_path / "telemetry.json").is_file()
+
+
+def test_subprocess_executor_uses_colab_sessions_and_usage_and_ignores_update_banner(tmp_path: Path) -> None:
+    from qwen_fleet_supervisor import SubprocessColabExecutor
+
+    seen_cmds: List[List[str]] = []
+
+    def fake_runner(cmd: List[str], timeout: float, env: Dict[str, str]) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        if cmd[1] == "sessions":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "[colab] A new version of Colab CLI is available: 0.8.1\n"
+                "[qwen4-01] gpu-l4-s-abc | Hardware: L4\n"
+                "[lc-colab-01] gpu-h100-s-def | Hardware: H100\n",
+                "",
+            )
+        if cmd[1] == "usage":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "Current balance: 120.5 compute units\nUsage rate: 2.73/hr\nActive assignments: 2\n",
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    acct = ColabAccountProfile("acct-1", tmp_path / "acct-1")
+    ex = SubprocessColabExecutor("colab", runner=fake_runner)
+    assert ex.list_sessions(acct) == ["qwen4-01", "lc-colab-01"]
+    assert ex.get_active_assignments(acct) == 2
+    assert seen_cmds[0][1] == "sessions"
+    assert seen_cmds[1][1] == "usage"

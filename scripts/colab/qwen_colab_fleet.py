@@ -873,7 +873,7 @@ class QwenColabFleetManager:
         return sessions
 
     def list_sessions(self, *, prefix: Optional[str] = None) -> List[Dict[str, Any]]:
-        res = self._run_colab(["ls"], timeout=30.0, check=False)
+        res = self._run_colab(["sessions"], timeout=30.0, check=False)
         parsed = self.parse_colab_ls_output(res.stdout or "")
         state = self._load_state()
         now = float(self.time_fn())
