@@ -202,6 +202,31 @@ def test_selective_staging_downloads_only_single_gguf_or_ignores_ggufs_for_vllm(
     assert len(snap_calls) == 1
     assert "gguf/*" in snap_calls[0]["ignore_patterns"]
 
+    # 3. vLLM stages from pre-cached Google Drive BF16 directory with zero HF download
+    drive_root = tmp_path / "drive_models"
+    drive_bf16 = drive_root / "Qwen4-35B-A3B-OBLITERATED-BF16"
+    drive_bf16.mkdir(parents=True)
+    (drive_bf16 / "config.json").write_text("{}", encoding="utf-8")
+    (drive_bf16 / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model-00001-of-00001.safetensors"}}), encoding="utf-8"
+    )
+    _write_valid_safetensors(drive_bf16 / "model-00001-of-00001.safetensors")
+
+    qwen_weights.probe_free_disk_gb = lambda _p=Path("/content"): 200.0
+    try:
+        res_drive = stage_qwen4_weights(
+            profile=g4_vllm,
+            local_root=tmp_path / "nvme_from_drive",
+            drive_root=drive_root,
+            direct_nvme=False,
+            snapshot_download_fn=lambda **_: (_ for _ in ()).throw(AssertionError("Should not download from HF")),
+        )
+    finally:
+        qwen_weights.probe_free_disk_gb = orig_probe_disk
+
+    assert res_drive["source"] == "drive_staged_to_nvme"
+    assert Path(res_drive["model_path"], "model-00001-of-00001.safetensors").is_file()
+
 
 def test_engine_command_builders_emit_exact_verified_flags_and_zero_secrets() -> None:
     l4 = detect_qwen4_gpu_profile(gpu_name="NVIDIA L4", vram_gb=22.03, compute_capability=(8, 9), host_ram_gb=53.0)

@@ -914,6 +914,34 @@ def stage_qwen4_weights(
             "source": "local_nvme_cached",
         }
 
+    if use_drive and drive_root is not None:
+        drive_bf16_dir = Path(drive_root) / "Qwen4-35B-A3B-OBLITERATED-BF16"
+        if not verify_bf16_dir(drive_bf16_dir):
+            free_nvme = probe_free_disk_gb(local_root)
+            if free_nvme is None or free_nvme >= 122.0:
+                logger.info("Staging verified BF16 safetensors from Google Drive -> NVMe (%s)...", local_bf16_dir)
+                for src_file in sorted(drive_bf16_dir.rglob("*")):
+                    if src_file.is_file():
+                        rel = src_file.relative_to(drive_bf16_dir)
+                        _copy_file_atomic(src_file, local_bf16_dir / rel)
+                return {
+                    "engine": "vllm",
+                    "quant": "BF16",
+                    "model_path": str(local_bf16_dir),
+                    "source": "drive_staged_to_nvme",
+                }
+            logger.warning(
+                "Tight NVMe space (%.1f GiB free < 122 GiB); serving BF16 directly from Drive: %s",
+                free_nvme,
+                drive_bf16_dir,
+            )
+            return {
+                "engine": "vllm",
+                "quant": "BF16",
+                "model_path": str(drive_bf16_dir),
+                "source": "drive_direct",
+            }
+
     free_nvme = probe_free_disk_gb(local_root)
     if free_nvme is not None and free_nvme < 120.0:
         raise RuntimeError(
