@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Secrets & local runtime state (NEVER commit!)
+.env
+.env.*
+!.env.example
+*.secret
+*.key
+*.pem
+fleet.json
+egress.json
+google-account-egress.json
+fleet_state.json
+supervisor_state.json
+fleet_telemetry.json
+*.log
+*.pid
+
+# Downloaded weights & caches
+models/
+*.gguf
+*.safetensors
+*.bin
+.cache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

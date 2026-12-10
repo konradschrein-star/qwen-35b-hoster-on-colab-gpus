@@ -1,0 +1,55 @@
+{
+  "router_url": "https://qwen-router.example.com",
+  "session_prefix": "qwen4",
+  "engine": "auto",
+  "quant": "auto",
+  "model_id": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+  "gpu_priority": [
+    "G4-BLACKWELL-96GB",
+    "H100",
+    "A100-80GB",
+    "A100-40GB",
+    "L4-24GB"
+  ],
+  "min_runtimes": 1,
+  "max_fleet_size": 4,
+  "requests_per_runtime": 2,
+  "max_starts_per_cycle": 2,
+  "idle_shutdown_seconds": 900,
+  "max_session_ttl_seconds": 14400,
+  "heartbeat_stale_seconds": 90,
+  "startup_grace_seconds": 600,
+  "account_cooldown_seconds": 300,
+  "min_burst_hours": 0.25,
+  "parallel_tier_probes": 2,
+  "auto_discover_accounts": true,
+  "require_oauth_token_on_disk": true,
+  "accounts_root": "/var/lib/qwen-colab/accounts",
+  "egress_file": null,
+  "default_daily_cu_cap": 120.0,
+  "default_min_cu_reserve": 5.0,
+  "default_max_concurrent_runtimes": 1,
+  "state_file": "/var/lib/qwen-colab/supervisor_state.json",
+  "telemetry_file": "/var/lib/qwen-colab/fleet_telemetry.json",
+  "colab_bin": "/opt/colab-venv/bin/colab",
+  "accounts": [
+    {
+      "account_id": "konrad-colab-01",
+      "oauth_home_dir": "/var/lib/qwen-colab/accounts/konrad-colab-01",
+      "daily_cu_cap": 120.0,
+      "min_cu_reserve": 5.0,
+      "max_concurrent_runtimes": 1,
+      "priority": 100,
+      "enabled": true
+    },
+    {
+      "account_id": "friend-colab-01",
+      "oauth_home_dir": "/var/lib/qwen-colab/accounts/friend-colab-01",
+      "daily_cu_cap": 100.0,
+      "min_cu_reserve": 5.0,
+      "max_concurrent_runtimes": 1,
+      "priority": 100,
+      "enabled": true
+    }
+  ]
+}

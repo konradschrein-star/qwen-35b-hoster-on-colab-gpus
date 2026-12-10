@@ -1,0 +1,705 @@
+"""
+Shared Multi-Colab OpenAI & Anthropic Reverse Proxy + Fleet Control Plane (`router.py`).
+
+Gives you and your friend ONE permanent API endpoint (`/v1/chat/completions`, `/v1/completions`,
+`/v1/messages`, `/v1/models`) backed by 1..N elastic Google Colab GPUs hosting
+`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`.
+
+Key guarantees:
+  - Zero-buffering async SSE streaming passthrough (`httpx` + FastAPI `StreamingResponse`).
+  - Least-loaded healthy node selection with automatic pre-first-byte failover across live Colab GPUs.
+  - Replay-protected HMAC-SHA256 (or constant-time Bearer) auth on `/v1/internal/qwen/*`.
+  - Multi-user constant-time API key auth (`QWEN_CLIENT_API_KEY="konrad-key,friend-key"`) accepting
+    both `Authorization: Bearer ...` (OpenAI SDK / Open WebUI / Cursor) and `x-api-key: ...` (Claude Code).
+  - Live `/v1/internal/qwen/fleet/status` telemetry consumed by `qwen_fleet_supervisor.py` for
+    demand-driven auto-scaling and dead/preempted runtime replacement.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import hmac
+import ipaddress
+import logging
+import os
+import threading
+import time
+import urllib.parse
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+logger = logging.getLogger("qwen4.router")
+
+DEFAULT_MODEL_ID = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED"
+DEFAULT_ALIASES = (
+    "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+    "qwen4-35b-obliterated",
+    "qwen4-35b",
+)
+
+
+def compute_worker_hmac(
+    worker_key: str,
+    timestamp: int,
+    method: str,
+    path: str,
+    nonce: str,
+    raw_body: bytes,
+) -> str:
+    prefix = f"{timestamp}.{method.upper()}.{path}.{nonce}.".encode("utf-8")
+    digest = hmac.new(worker_key.encode("utf-8"), prefix + raw_body, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def _parse_csv_keys(raw: Optional[str]) -> Tuple[str, ...]:
+    if not raw:
+        return ()
+    return tuple(k.strip() for k in raw.split(",") if k.strip())
+
+
+def _is_valid_worker_url(url: str, *, allow_private: bool = True) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if allow_private:
+        return True
+    host = parsed.hostname.strip("[]").lower()
+    if host in ("localhost",):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+@dataclass
+class RouterConfig:
+    worker_key: str = ""
+    client_api_keys: Tuple[str, ...] = ()
+    dev_no_auth: bool = False
+    heartbeat_ttl_seconds: float = 75.0
+    max_consecutive_failures: int = 3
+    request_timeout_seconds: float = 600.0
+    connect_timeout_seconds: float = 15.0
+    allow_private_worker_urls: bool = True
+    hmac_skew_seconds: int = 300
+
+    @classmethod
+    def from_env(cls) -> "RouterConfig":
+        worker_key = (os.environ.get("QWEN_WORKER_KEY") or "").strip()
+        client_keys = _parse_csv_keys(os.environ.get("QWEN_CLIENT_API_KEY") or os.environ.get("QWEN_API_KEY"))
+        dev_no_auth = os.environ.get("QWEN_ROUTER_DEV_NO_AUTH", "0").strip().lower() in ("1", "true", "yes")
+        allow_priv = os.environ.get("ALLOW_PRIVATE_WORKER_URLS", "1").strip().lower() in ("1", "true", "yes")
+        return cls(
+            worker_key=worker_key,
+            client_api_keys=client_keys,
+            dev_no_auth=dev_no_auth,
+            heartbeat_ttl_seconds=float(os.environ.get("QWEN_HEARTBEAT_TTL_SECONDS", "75")),
+            allow_private_worker_urls=allow_priv,
+        )
+
+
+@dataclass
+class ColabWorkerNode:
+    node_id: str
+    label: str
+    tunnel_url: str
+    worker_api_key: str = ""
+    engine: str = "llama_cpp"
+    quant: str = "Q4_K_M"
+    model_id: str = DEFAULT_MODEL_ID
+    models: List[str] = field(default_factory=lambda: list(DEFAULT_ALIASES))
+    tier_id: str = "unknown"
+    ctx_size: int = 32768
+    max_concurrency: int = 2
+    reported_in_flight: int = 0
+    router_in_flight: int = 0
+    healthy: bool = True
+    reclaimed: bool = False
+    reclaim_reason: Optional[str] = None
+    gpu_name: str = "unknown"
+    vram_used_gb: Optional[float] = None
+    vram_total_gb: Optional[float] = None
+    colab_account: Optional[str] = None
+    colab_balance_cu: Optional[float] = None
+    colab_usage_rate_cu_hr: Optional[float] = None
+    guardrails: Dict[str, Any] = field(default_factory=dict)
+    registered_at: float = 0.0
+    last_heartbeat_at: float = 0.0
+    total_requests: int = 0
+    failed_requests: int = 0
+    consecutive_failures: int = 0
+
+    @property
+    def effective_in_flight(self) -> int:
+        return max(self.router_in_flight, self.reported_in_flight)
+
+    def is_routable(self, now: float, *, heartbeat_ttl: float, max_failures: int) -> bool:
+        if self.reclaimed or not self.healthy:
+            return False
+        if self.consecutive_failures >= max_failures:
+            return False
+        if (now - self.last_heartbeat_at) > heartbeat_ttl:
+            return False
+        return bool(self.tunnel_url)
+
+    def to_public_dict(self, now: float, *, heartbeat_ttl: float, max_failures: int) -> Dict[str, Any]:
+        """Sanitized node snapshot — NEVER includes `worker_api_key`."""
+        age_ms = round(max(0.0, (now - self.last_heartbeat_at) * 1000.0), 1)
+        routable = self.is_routable(now, heartbeat_ttl=heartbeat_ttl, max_failures=max_failures)
+        return {
+            "id": self.node_id,
+            "label": self.label,
+            "mode": "tunnel",
+            "healthy": routable,
+            "is_active": not self.reclaimed,
+            "in_flight_requests": self.effective_in_flight,
+            "max_concurrency": self.max_concurrency,
+            "heartbeat_age_ms": age_ms,
+            "engine": self.engine,
+            "quant": self.quant,
+            "model_id": self.model_id,
+            "models": list(self.models),
+            "tier_id": self.tier_id,
+            "ctx_size": self.ctx_size,
+            "gpu_name": self.gpu_name,
+            "vram_used_gb": self.vram_used_gb,
+            "vram_total_gb": self.vram_total_gb,
+            "total_requests": self.total_requests,
+            "failed_requests": self.failed_requests,
+            "consecutive_failures": self.consecutive_failures,
+            "reclaim_reason": self.reclaim_reason,
+            "worker_telemetry": {
+                "colab_account": self.colab_account,
+                "colab_balance_cu": self.colab_balance_cu,
+                "colab_usage_rate_cu_hr": self.colab_usage_rate_cu_hr,
+                "guardrails": dict(self.guardrails),
+            },
+        }
+
+
+class FleetRegistry:
+    """Thread-safe registry of live Colab GPU workers, active load, and replay nonce protection."""
+
+    def __init__(self, cfg: RouterConfig, *, time_fn: Callable[[], float] = time.time) -> None:
+        self.cfg = cfg
+        self.time_fn = time_fn
+        self._lock = threading.Lock()
+        self._nodes: Dict[str, ColabWorkerNode] = {}
+        self._recent_requests: Deque[float] = collections.deque()
+        self._seen_nonces: Dict[str, float] = {}
+
+    def verify_and_record_nonce(self, nonce: str, now: float) -> bool:
+        with self._lock:
+            cutoff = now - float(self.cfg.hmac_skew_seconds)
+            expired = [k for k, ts in self._seen_nonces.items() if ts < cutoff]
+            for k in expired:
+                del self._seen_nonces[k]
+            if nonce in self._seen_nonces:
+                return False
+            self._seen_nonces[nonce] = now
+            return True
+
+    def register_or_update(self, payload: Dict[str, Any]) -> ColabWorkerNode:
+        now = float(self.time_fn())
+        node_id = str(payload.get("node_id") or "").strip()
+        tunnel_url = str(payload.get("tunnel_url") or payload.get("url") or "").strip().rstrip("/")
+        if not node_id or len(node_id) > 80:
+            raise ValueError("Invalid or missing node_id")
+        if not _is_valid_worker_url(tunnel_url, allow_private=self.cfg.allow_private_worker_urls):
+            raise ValueError(f"Invalid or disallowed tunnel_url: '{tunnel_url}'")
+
+        raw_models = payload.get("models")
+        models = (
+            [str(m).strip() for m in raw_models if str(m).strip()]
+            if isinstance(raw_models, list) and raw_models
+            else [str(payload.get("model_id") or DEFAULT_MODEL_ID)]
+        )
+
+        with self._lock:
+            existing = self._nodes.get(node_id)
+            if existing is None:
+                node = ColabWorkerNode(
+                    node_id=node_id,
+                    label=str(payload.get("label") or f"Colab Qwen4 ({node_id})"),
+                    tunnel_url=tunnel_url,
+                    worker_api_key=str(payload.get("worker_api_key") or ""),
+                    engine=str(payload.get("engine") or "llama_cpp"),
+                    quant=str(payload.get("quant") or "Q4_K_M"),
+                    model_id=str(payload.get("model_id") or DEFAULT_MODEL_ID),
+                    models=models,
+                    tier_id=str(payload.get("tier_id") or "unknown"),
+                    ctx_size=max(1024, int(payload.get("ctx_size") or 32768)),
+                    max_concurrency=max(1, int(payload.get("max_concurrency") or 2)),
+                    reported_in_flight=max(0, int(payload.get("in_flight") or 0)),
+                    healthy=bool(payload.get("healthy", True)),
+                    gpu_name=str(payload.get("gpu_name") or "unknown"),
+                    vram_used_gb=float(payload["vram_used_gb"]) if isinstance(payload.get("vram_used_gb"), (int, float)) else None,
+                    vram_total_gb=float(payload["vram_total_gb"]) if isinstance(payload.get("vram_total_gb"), (int, float)) else None,
+                    colab_account=str(payload["colab_account"]) if payload.get("colab_account") else None,
+                    colab_balance_cu=float(payload["colab_balance_cu"]) if isinstance(payload.get("colab_balance_cu"), (int, float)) else None,
+                    colab_usage_rate_cu_hr=float(payload["colab_usage_rate_cu_hr"])
+                    if isinstance(payload.get("colab_usage_rate_cu_hr"), (int, float))
+                    else None,
+                    guardrails=dict(payload.get("guardrails") or {}),
+                    registered_at=now,
+                    last_heartbeat_at=now,
+                )
+                self._nodes[node_id] = node
+                return node
+
+            existing.tunnel_url = tunnel_url
+            if payload.get("label"):
+                existing.label = str(payload["label"])
+            if "worker_api_key" in payload and payload["worker_api_key"]:
+                existing.worker_api_key = str(payload["worker_api_key"])
+            existing.engine = str(payload.get("engine") or existing.engine)
+            existing.quant = str(payload.get("quant") or existing.quant)
+            existing.model_id = str(payload.get("model_id") or existing.model_id)
+            existing.models = models
+            existing.tier_id = str(payload.get("tier_id") or existing.tier_id)
+            if payload.get("ctx_size"):
+                existing.ctx_size = max(1024, int(payload["ctx_size"]))
+            if payload.get("max_concurrency"):
+                existing.max_concurrency = max(1, int(payload["max_concurrency"]))
+            existing.reported_in_flight = max(0, int(payload.get("in_flight") or 0))
+            existing.healthy = bool(payload.get("healthy", True))
+            existing.reclaimed = False
+            existing.reclaim_reason = None
+            if existing.healthy:
+                existing.consecutive_failures = 0
+            if payload.get("gpu_name"):
+                existing.gpu_name = str(payload["gpu_name"])
+            if isinstance(payload.get("vram_used_gb"), (int, float)):
+                existing.vram_used_gb = float(payload["vram_used_gb"])
+            if isinstance(payload.get("vram_total_gb"), (int, float)):
+                existing.vram_total_gb = float(payload["vram_total_gb"])
+            if payload.get("colab_account"):
+                existing.colab_account = str(payload["colab_account"])
+            if isinstance(payload.get("colab_balance_cu"), (int, float)):
+                existing.colab_balance_cu = float(payload["colab_balance_cu"])
+            if isinstance(payload.get("colab_usage_rate_cu_hr"), (int, float)):
+                existing.colab_usage_rate_cu_hr = float(payload["colab_usage_rate_cu_hr"])
+            if isinstance(payload.get("guardrails"), dict):
+                existing.guardrails = dict(payload["guardrails"])
+            existing.last_heartbeat_at = now
+            return existing
+
+    def deregister(self, node_id: str) -> bool:
+        with self._lock:
+            return self._nodes.pop(node_id, None) is not None
+
+    def reclaim(self, node_id: str, reason: str) -> bool:
+        with self._lock:
+            node = self._nodes.get(node_id)
+            if node is None:
+                return False
+            node.healthy = False
+            node.reclaimed = True
+            node.reclaim_reason = reason
+            return True
+
+    def record_client_request_arrival(self) -> None:
+        now = float(self.time_fn())
+        with self._lock:
+            self._recent_requests.append(now)
+            cutoff = now - 300.0
+            while self._recent_requests and self._recent_requests[0] < cutoff:
+                self._recent_requests.popleft()
+
+    def select_candidates(self, exclude: Optional[Set[str]] = None) -> List[ColabWorkerNode]:
+        now = float(self.time_fn())
+        excluded = exclude or set()
+        with self._lock:
+            cands = [
+                n
+                for n in self._nodes.values()
+                if n.node_id not in excluded
+                and n.is_routable(
+                    now,
+                    heartbeat_ttl=self.cfg.heartbeat_ttl_seconds,
+                    max_failures=self.cfg.max_consecutive_failures,
+                )
+            ]
+            # Prefer least loaded relative to concurrency, then highest VRAM GPU (G4/H100/A100 before L4)
+            cands.sort(
+                key=lambda n: (
+                    n.effective_in_flight / float(max(1, n.max_concurrency)),
+                    n.effective_in_flight,
+                    -(n.vram_total_gb or 0.0),
+                    n.node_id,
+                )
+            )
+            return cands
+
+    def acquire_node(self, node_id: str) -> None:
+        with self._lock:
+            n = self._nodes.get(node_id)
+            if n is not None:
+                n.router_in_flight += 1
+                n.total_requests += 1
+
+    def release_node(self, node_id: str, *, failed: bool = False) -> None:
+        with self._lock:
+            n = self._nodes.get(node_id)
+            if n is not None:
+                n.router_in_flight = max(0, n.router_in_flight - 1)
+                if failed:
+                    n.failed_requests += 1
+                    n.consecutive_failures += 1
+                else:
+                    n.consecutive_failures = 0
+
+    def list_models(self) -> List[Dict[str, Any]]:
+        now = float(self.time_fn())
+        seen: Set[str] = set()
+        out: List[Dict[str, Any]] = []
+        with self._lock:
+            for n in self._nodes.values():
+                if not n.is_routable(
+                    now,
+                    heartbeat_ttl=self.cfg.heartbeat_ttl_seconds,
+                    max_failures=self.cfg.max_consecutive_failures,
+                ):
+                    continue
+                for m in n.models or [n.model_id]:
+                    if m not in seen:
+                        seen.add(m)
+                        out.append(
+                            {
+                                "id": m,
+                                "object": "model",
+                                "created": int(n.registered_at or now),
+                                "owned_by": "obliteratus-colab-fleet",
+                            }
+                        )
+        if not out:
+            for alias in DEFAULT_ALIASES:
+                out.append(
+                    {
+                        "id": alias,
+                        "object": "model",
+                        "created": int(now),
+                        "owned_by": "obliteratus-colab-fleet",
+                    }
+                )
+        return out
+
+    def snapshot_status(self) -> Dict[str, Any]:
+        now = float(self.time_fn())
+        with self._lock:
+            cutoff = now - 300.0
+            while self._recent_requests and self._recent_requests[0] < cutoff:
+                self._recent_requests.popleft()
+            recent_5m = len(self._recent_requests)
+            nodes_out = [
+                n.to_public_dict(
+                    now,
+                    heartbeat_ttl=self.cfg.heartbeat_ttl_seconds,
+                    max_failures=self.cfg.max_consecutive_failures,
+                )
+                for n in sorted(self._nodes.values(), key=lambda x: x.node_id)
+            ]
+        healthy_nodes = [n for n in nodes_out if n["healthy"]]
+        active_reqs = sum(int(n["in_flight_requests"]) for n in healthy_nodes)
+        total_capacity = sum(int(n["max_concurrency"]) for n in healthy_nodes)
+        total_vram = round(sum(float(n["vram_total_gb"] or 0.0) for n in healthy_nodes), 2)
+        return {
+            "ok": True,
+            "timestamp": int(now),
+            "healthy_nodes": len(healthy_nodes),
+            "total_nodes": len(nodes_out),
+            "active_requests": active_reqs,
+            "recent_requests_5m": recent_5m,
+            "total_capacity": total_capacity,
+            "total_vram_gb": total_vram,
+            "nodes": nodes_out,
+        }
+
+
+# ---------------------------------------------------------------------------
+# FastAPI Application Factory
+# ---------------------------------------------------------------------------
+
+
+def create_router_app(
+    cfg: Optional[RouterConfig] = None,
+    *,
+    registry: Optional[FleetRegistry] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+    time_fn: Callable[[], float] = time.time,
+) -> FastAPI:
+    config = cfg or RouterConfig.from_env()
+    reg = registry or FleetRegistry(config, time_fn=time_fn)
+    owns_client = http_client is None
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if owns_client:
+            app.state.http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(
+                    connect=config.connect_timeout_seconds,
+                    read=config.request_timeout_seconds,
+                    write=60.0,
+                    pool=30.0,
+                ),
+                follow_redirects=True,
+            )
+        else:
+            app.state.http_client = http_client
+        try:
+            yield
+        finally:
+            if owns_client and app.state.http_client is not None:
+                await app.state.http_client.aclose()
+
+    app = FastAPI(
+        title="Qwen4-35B-OBLITERATED Multi-Colab GPU Router",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    app.state.registry = reg
+    app.state.config = config
+
+    def _require_client_auth(request: Request) -> None:
+        if config.dev_no_auth and not config.client_api_keys:
+            return
+        if not config.client_api_keys:
+            raise HTTPException(
+                status_code=503,
+                detail="Router misconfigured: set QWEN_CLIENT_API_KEY (or QWEN_ROUTER_DEV_NO_AUTH=1 for local dev).",
+            )
+        presented = ""
+        auth_hdr = request.headers.get("authorization") or ""
+        if auth_hdr.lower().startswith("bearer "):
+            presented = auth_hdr[7:].strip()
+        if not presented:
+            presented = (request.headers.get("x-api-key") or "").strip()
+        if not presented or not any(hmac.compare_digest(presented, k) for k in config.client_api_keys):
+            raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
+    async def _require_worker_auth(request: Request) -> bytes:
+        raw_body = await request.body()
+        if config.dev_no_auth and not config.worker_key:
+            return raw_body
+        if not config.worker_key:
+            raise HTTPException(status_code=503, detail="Router misconfigured: set QWEN_WORKER_KEY.")
+
+        sig = (request.headers.get("x-worker-signature") or "").strip()
+        ts_raw = (request.headers.get("x-worker-timestamp") or "").strip()
+        nonce = (request.headers.get("x-worker-nonce") or "").strip()
+        if sig and ts_raw and nonce:
+            try:
+                ts = int(ts_raw)
+            except ValueError as exc:
+                raise HTTPException(status_code=401, detail="Invalid X-Worker-Timestamp") from exc
+            now = float(time_fn())
+            if abs(now - ts) > config.hmac_skew_seconds:
+                raise HTTPException(status_code=401, detail="Stale worker request timestamp")
+            expected = compute_worker_hmac(config.worker_key, ts, request.method, request.url.path, nonce, raw_body)
+            if not hmac.compare_digest(sig, expected):
+                raise HTTPException(status_code=401, detail="Invalid worker HMAC signature")
+            if not reg.verify_and_record_nonce(nonce, now):
+                raise HTTPException(status_code=409, detail="Replayed worker request nonce")
+            return raw_body
+
+        presented = (request.headers.get("x-worker-key") or "").strip()
+        if not presented:
+            auth_hdr = request.headers.get("authorization") or ""
+            if auth_hdr.lower().startswith("bearer "):
+                presented = auth_hdr[7:].strip()
+        if not presented or not hmac.compare_digest(presented, config.worker_key):
+            raise HTTPException(status_code=401, detail="Invalid or missing worker credentials.")
+        return raw_body
+
+    # --- Liveness & Public Fleet Summary ---
+
+    @app.get("/health")
+    async def health() -> Dict[str, Any]:
+        snap = reg.snapshot_status()
+        return {
+            "status": "ok",
+            "healthy_nodes": snap["healthy_nodes"],
+            "total_nodes": snap["total_nodes"],
+            "active_requests": snap["active_requests"],
+        }
+
+    @app.get("/ready")
+    async def ready() -> Response:
+        snap = reg.snapshot_status()
+        code = 200 if snap["healthy_nodes"] > 0 else 503
+        return JSONResponse(
+            status_code=code,
+            content={"ready": snap["healthy_nodes"] > 0, **snap},
+        )
+
+    @app.get("/fleet/summary")
+    async def fleet_summary(request: Request) -> Dict[str, Any]:
+        _require_client_auth(request)
+        return reg.snapshot_status()
+
+    # --- Internal Worker Control Plane ---
+
+    @app.post("/v1/internal/qwen/worker/register")
+    @app.post("/v1/internal/qwen/worker/heartbeat")
+    async def worker_register_or_heartbeat(request: Request) -> Dict[str, Any]:
+        raw = await _require_worker_auth(request)
+        try:
+            payload = await request.json() if raw else {}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Payload must be a JSON object")
+        try:
+            node = reg.register_or_update(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "node_id": node.node_id, "healthy": node.healthy}
+
+    @app.post("/v1/internal/qwen/worker/deregister")
+    async def worker_deregister(request: Request) -> Dict[str, Any]:
+        raw = await _require_worker_auth(request)
+        payload = await request.json() if raw else {}
+        node_id = str((payload or {}).get("node_id") or "").strip()
+        if not node_id:
+            raise HTTPException(status_code=422, detail="Missing node_id")
+        removed = reg.deregister(node_id)
+        return {"ok": True, "node_id": node_id, "removed": removed}
+
+    @app.post("/v1/internal/qwen/worker/reclaim")
+    async def worker_reclaim(request: Request) -> Dict[str, Any]:
+        raw = await _require_worker_auth(request)
+        payload = await request.json() if raw else {}
+        node_id = str((payload or {}).get("node_id") or "").strip()
+        reason = str((payload or {}).get("reason") or "reclaimed").strip()
+        if not node_id:
+            raise HTTPException(status_code=422, detail="Missing node_id")
+        reclaimed = reg.reclaim(node_id, reason=reason)
+        return {"ok": True, "node_id": node_id, "reclaimed": reclaimed, "reason": reason}
+
+    @app.get("/v1/internal/qwen/fleet/status")
+    async def internal_fleet_status(request: Request) -> Dict[str, Any]:
+        await _require_worker_auth(request)
+        return reg.snapshot_status()
+
+    # --- OpenAI & Anthropic Client API Plane ---
+
+    @app.get("/v1/models")
+    async def list_models(request: Request) -> Dict[str, Any]:
+        _require_client_auth(request)
+        return {"object": "list", "data": reg.list_models()}
+
+    async def _proxy_inference(request: Request, upstream_path: str) -> Response:
+        _require_client_auth(request)
+        reg.record_client_request_arrival()
+        body_bytes = await request.body()
+
+        client: httpx.AsyncClient = app.state.http_client
+        excluded: Set[str] = set()
+        last_error = "No healthy Qwen4-35B Colab GPU nodes online. Start a Colab worker or wait for auto-scaler."
+
+        while True:
+            candidates = reg.select_candidates(exclude=excluded)
+            if not candidates:
+                raise HTTPException(status_code=503, detail=last_error)
+
+            node = candidates[0]
+            excluded.add(node.node_id)
+            reg.acquire_node(node.node_id)
+
+            fwd_headers: Dict[str, str] = {
+                "Content-Type": request.headers.get("content-type", "application/json"),
+                "Accept": request.headers.get("accept", "*/*"),
+            }
+            if request.headers.get("anthropic-version"):
+                fwd_headers["anthropic-version"] = request.headers["anthropic-version"]
+            if node.worker_api_key:
+                fwd_headers["Authorization"] = f"Bearer {node.worker_api_key}"
+                fwd_headers["x-api-key"] = node.worker_api_key
+
+            target_url = f"{node.tunnel_url}{upstream_path}"
+            try:
+                req = client.build_request("POST", target_url, headers=fwd_headers, content=body_bytes)
+                upstream_resp = await client.send(req, stream=True)
+            except (httpx.HTTPError, OSError) as exc:
+                reg.release_node(node.node_id, failed=True)
+                last_error = f"Colab node {node.node_id} unreachable: {exc}"
+                logger.warning("%s; attempting failover...", last_error)
+                continue
+
+            if upstream_resp.status_code in (502, 503, 504):
+                err_txt = (await upstream_resp.aread()).decode("utf-8", errors="replace")[:300]
+                await upstream_resp.aclose()
+                reg.release_node(node.node_id, failed=True)
+                last_error = f"Colab node {node.node_id} returned HTTP {upstream_resp.status_code}: {err_txt}"
+                logger.warning("%s; attempting failover...", last_error)
+                continue
+
+            content_type = upstream_resp.headers.get("content-type", "application/json")
+            resp_headers = {
+                "X-Qwen-Colab-Node": node.node_id,
+                "X-Qwen-Colab-Tier": node.tier_id,
+            }
+            if "text/event-stream" in content_type.lower():
+                resp_headers["Cache-Control"] = "no-cache"
+                resp_headers["X-Accel-Buffering"] = "no"
+
+            async def _stream_body() -> AsyncIterator[bytes]:
+                stream_failed = False
+                try:
+                    async for chunk in upstream_resp.aiter_bytes():
+                        yield chunk
+                except Exception as exc:
+                    stream_failed = True
+                    logger.warning("Stream interrupted from node %s: %s", node.node_id, exc)
+                    raise
+                finally:
+                    await upstream_resp.aclose()
+                    reg.release_node(node.node_id, failed=stream_failed)
+
+            return StreamingResponse(
+                _stream_body(),
+                status_code=upstream_resp.status_code,
+                media_type=content_type,
+                headers=resp_headers,
+            )
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(request: Request) -> Response:
+        return await _proxy_inference(request, "/v1/chat/completions")
+
+    @app.post("/v1/completions")
+    async def completions(request: Request) -> Response:
+        return await _proxy_inference(request, "/v1/completions")
+
+    @app.post("/v1/messages")
+    async def anthropic_messages(request: Request) -> Response:
+        return await _proxy_inference(request, "/v1/messages")
+
+    return app
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    p = argparse.ArgumentParser(description="Qwen4-35B-OBLITERATED Multi-Colab GPU Router")
+    p.add_argument("--host", default=os.environ.get("QWEN_ROUTER_HOST", "0.0.0.0"))
+    p.add_argument("--port", type=int, default=int(os.environ.get("QWEN_ROUTER_PORT", "8080")))
+    args = p.parse_args(argv)
+    app = create_router_app()
+    uvicorn.run(app, host=args.host, port=args.port, workers=1)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

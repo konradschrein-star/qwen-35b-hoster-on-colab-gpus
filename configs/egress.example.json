@@ -1,0 +1,20 @@
+{
+  "accounts": {
+    "konrad-colab-01": {
+      "provider": "fixed_isp",
+      "proxy_url": "http://USER:PASS@PROXY_HOST:PORT",
+      "ip": "203.0.113.10",
+      "colab_home": "/var/lib/qwen-colab/accounts/konrad-colab-01",
+      "products": ["colab"],
+      "ready": true
+    },
+    "friend-colab-01": {
+      "provider": "fixed_isp",
+      "proxy_url": "http://USER:PASS@PROXY_HOST:PORT",
+      "ip": "203.0.113.11",
+      "colab_home": "/var/lib/qwen-colab/accounts/friend-colab-01",
+      "products": ["colab"],
+      "ready": true
+    }
+  }
+}
