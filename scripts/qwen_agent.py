@@ -2,20 +2,19 @@
 """
 1-Command Coding Agent Harness Launcher for Qwen4-35B-A3B-OBLITERATED on Colab (`qwen_agent.py`).
 
-Connects proper full-tool coding agent CLIs (**Claude Code** or **OpenCode**) straight to your
-headless Google Colab Qwen4-35B endpoint (either a shared `router.py` URL or a direct Cloudflare
-tunnel URL) with zero manual environment variable juggling.
+Connects proper full-tool coding agent CLIs (**Pi**, **OpenCode**, or **Claude Code**) straight
+to your headless Google Colab Qwen4-35B endpoint (either a shared `router.py` URL or a direct
+Cloudflare tunnel URL) with zero manual environment variable juggling.
 
 Examples:
-  # Launch interactive Claude Code backed by Qwen4-35B (native /v1/messages, zero proxy):
-  python scripts/qwen_agent.py claude --base-url https://your-qwen-url --api-key "$QWEN_API_KEY"
+  # Launch Pi coding agent (minimalist <1K prompt, fastest with Qwen4-35B):
+  python scripts/qwen_agent.py pi --base-url https://your-qwen-url --api-key "$QWEN_API_KEY"
 
-  # Run a headless autonomous coding task via Claude Code:
-  python scripts/qwen_agent.py claude --base-url https://your-qwen-url --api-key "$QWEN_API_KEY" \
-    --prompt "Add pytest coverage for auth.py and make all tests pass"
-
-  # Generate/update opencode.json and launch OpenCode (interactive or headless with --prompt):
+  # Launch OpenCode (batteries-included model-agnostic coding agent):
   python scripts/qwen_agent.py opencode --base-url https://your-qwen-url --api-key "$QWEN_API_KEY"
+
+  # Launch Claude Code backed by Qwen4-35B (native /v1/messages, zero proxy):
+  python scripts/qwen_agent.py claude --base-url https://your-qwen-url --api-key "$QWEN_API_KEY"
 """
 
 from __future__ import annotations
@@ -55,9 +54,39 @@ def build_claude_code_env(
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
             "CLAUDE_CODE_SUBAGENT_MODEL": model,
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
         }
     )
     return env
+
+
+def build_pi_provider_entry(
+    *,
+    base_url: str,
+    model: str = DEFAULT_MODEL,
+    context_limit: int = 131072,
+    output_limit: int = 16384,
+) -> Dict[str, object]:
+    """Build a `~/.pi/agent/models.json` provider block for Pi coding agent (`openai-completions`)."""
+    clean_url = base_url.strip().rstrip("/")
+    if not clean_url.endswith("/v1"):
+        clean_url = f"{clean_url}/v1"
+    return {
+        "baseUrl": clean_url,
+        "api": "openai-completions",
+        "apiKey": "$QWEN_API_KEY",
+        "models": [
+            {
+                "id": model,
+                "name": "Qwen4-35B-A3B-OBLITERATED (Colab)",
+                "reasoning": True,
+                "input": ["text"],
+                "contextWindow": int(context_limit),
+                "maxTokens": int(output_limit),
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            }
+        ],
+    }
 
 
 def build_opencode_config(
@@ -98,8 +127,8 @@ def build_opencode_config(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="Launch Claude Code or OpenCode backed by Colab Qwen4-35B")
-    p.add_argument("harness", choices=("claude", "opencode"), help="Coding agent harness to launch.")
+    p = argparse.ArgumentParser(description="Launch Pi, OpenCode, or Claude Code backed by Colab Qwen4-35B")
+    p.add_argument("harness", choices=("pi", "opencode", "claude"), help="Coding agent harness to launch.")
     p.add_argument(
         "--base-url",
         default=os.environ.get("QWEN_ROUTER_URL") or os.environ.get("QWEN_PUBLIC_URL") or "",
@@ -139,6 +168,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("ERROR: `claude` CLI not found in PATH. Install: npm install -g @anthropic-ai/claude-code", file=sys.stderr)
             return 1
         cmd = [exe]
+        if args.prompt:
+            cmd.extend(["-p", args.prompt])
+        cmd.extend(extra_args)
+        return int(subprocess.run(cmd, cwd=str(args.cwd), env=env).returncode)
+
+    if args.harness == "pi":
+        provider_entry = build_pi_provider_entry(
+            base_url=args.base_url,
+            model=args.model,
+            context_limit=args.context_limit,
+            output_limit=args.output_limit,
+        )
+        if args.write_config_only:
+            print(json.dumps({"providers": {"qwen4-colab": provider_entry}}, indent=2))
+            return 0
+        models_path = Path.home() / ".pi" / "agent" / "models.json"
+        models_path.parent.mkdir(parents=True, exist_ok=True)
+        existing: Dict[str, object] = {}
+        if models_path.is_file():
+            try:
+                loaded = json.loads(models_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        providers = existing.get("providers")
+        if not isinstance(providers, dict):
+            providers = {}
+        providers["qwen4-colab"] = provider_entry
+        existing["providers"] = providers
+        models_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+        exe = shutil.which("pi")
+        if not exe:
+            print(
+                f"Updated {models_path} with provider `qwen4-colab`. Install Pi (`npm install -g @mariozechner/pi-coding-agent`) then run `pi --provider qwen4-colab --model {args.model}`.",
+                file=sys.stderr,
+            )
+            return 1
+        env = dict(os.environ)
+        env["QWEN_API_KEY"] = args.api_key
+        cmd = [exe, "--provider", "qwen4-colab", "--model", args.model]
         if args.prompt:
             cmd.extend(["-p", args.prompt])
         cmd.extend(extra_args)

@@ -37,13 +37,19 @@ def test_qwen_agent_launcher_builders() -> None:
     import sys
 
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    from qwen_agent import build_claude_code_env, build_opencode_config  # noqa: E402
+    from qwen_agent import build_claude_code_env, build_opencode_config, build_pi_provider_entry  # noqa: E402
 
     env = build_claude_code_env(base_url="https://qwen.example.com/v1", api_key="k123", model="qwen4-35b", base_env={})
     assert env["ANTHROPIC_BASE_URL"] == "https://qwen.example.com"
     assert env["ANTHROPIC_AUTH_TOKEN"] == "k123"
     assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "qwen4-35b"
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    assert env["CLAUDE_CODE_ATTRIBUTION_HEADER"] == "0"
+
+    pi_cfg = build_pi_provider_entry(base_url="https://qwen.example.com", model="qwen4-35b")
+    assert pi_cfg["api"] == "openai-completions"
+    assert pi_cfg["baseUrl"] == "https://qwen.example.com/v1"
+    assert pi_cfg["apiKey"] == "$QWEN_API_KEY"
 
     oc = build_opencode_config(base_url="https://qwen.example.com", model="qwen4-35b")
     assert oc["model"] == "qwen4-colab/qwen4-35b"
