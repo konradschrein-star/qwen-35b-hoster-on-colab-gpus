@@ -226,6 +226,7 @@ class SupervisorConfig:
     router_url: str
     worker_key: str
     accounts: List[ColabAccountProfile]
+    worker_router_url: str = ""
     session_prefix: str = "qwen4"
     engine: str = "auto"
     quant: str = "auto"
@@ -248,6 +249,7 @@ class SupervisorConfig:
     egress_file: Optional[Path] = None
     auto_discover_accounts: bool = False
     require_oauth_token_on_disk: bool = False
+    skip_accounts_with_external_sessions: bool = True
     default_daily_cu_cap: float = 120.0
     default_min_cu_reserve: float = 5.0
     default_max_concurrent_runtimes: int = 1
@@ -259,6 +261,9 @@ class SupervisorConfig:
         self.router_url = self.router_url.strip().rstrip("/")
         if self.router_url and not self.router_url.startswith(("http://", "https://")):
             raise ValueError("router_url must start with http:// or https://")
+        self.worker_router_url = (self.worker_router_url or "").strip().rstrip("/")
+        if self.worker_router_url and not self.worker_router_url.startswith(("http://", "https://")):
+            raise ValueError("worker_router_url must start with http:// or https://")
         self.session_prefix = self.session_prefix.strip()
         if not SAFE_PREFIX_RE.match(self.session_prefix):
             raise ValueError(f"Invalid session_prefix '{self.session_prefix}'")
@@ -538,6 +543,18 @@ class SubprocessColabExecutor:
         except Exception as exc:
             logger.warning("colab stop failed for %s/%s: %s", account.account_id, session_id, redact_credentials(str(exc)))
             return False
+
+    def get_active_assignments(self, account: ColabAccountProfile) -> Optional[int]:
+        """Return total active Colab runtime assignments on this account (any workload)."""
+        try:
+            res = self._runner([self.colab_bin, "status"], 20.0, self._account_env(account))
+        except Exception:
+            return None
+        if res.returncode != 0:
+            return None
+        text = (res.stdout or "") + "\n" + (res.stderr or "")
+        m = re.search(r"Active\s+assignments:\s*(\d+)", text, re.IGNORECASE)
+        return int(m.group(1)) if m else None
 
     def get_usage(self, account: ColabAccountProfile) -> Dict[str, Optional[float]]:
         out: Dict[str, Optional[float]] = {"balance_cu": None, "usage_rate_cu_hr": None}
@@ -919,9 +936,14 @@ class QwenFleetSupervisor:
         return sum(1 for r in self.runtimes.values() if r.account_id == account_id)
 
     def select_eligible_accounts_for_tier(
-        self, tier: GpuTierSpec, now: float
+        self,
+        tier: GpuTierSpec,
+        now: float,
+        *,
+        external_busy_accounts: Optional[set[str]] = None,
     ) -> Tuple[List[ColabAccountProfile], List[str]]:
         self._ensure_account_budgets()
+        busy_ext = external_busy_accounts or set()
         min_needed_cu = tier.est_cu_per_hour * self.cfg.min_burst_hours
         candidates: List[Tuple[float, int, str, ColabAccountProfile]] = []
         skipped: List[str] = []
@@ -930,6 +952,9 @@ class QwenFleetSupervisor:
                 continue
             if not self.is_account_enrolled(acct):
                 skipped.append(f"{acct.account_id}:needs_oauth")
+                continue
+            if acct.account_id in busy_ext:
+                skipped.append(f"{acct.account_id}:busy_external_workload")
                 continue
             rec = self.budgets[acct.account_id]
             if rec.cooldown_until > now:
@@ -966,6 +991,8 @@ class QwenFleetSupervisor:
         if not candidates:
             return False
 
+        worker_cb_url = self.cfg.worker_router_url or self.cfg.router_url
+
         if self.cfg.dry_run or self.cfg.parallel_tier_probes <= 1 or len(candidates) == 1:
             for acct in candidates:
                 sid = self._reserve_session_ids(1)[0]
@@ -976,7 +1003,7 @@ class QwenFleetSupervisor:
                         acct,
                         sid,
                         tier_spec,
-                        router_url=self.cfg.router_url,
+                        router_url=worker_cb_url,
                         worker_key=self.cfg.worker_key,
                         idle_shutdown_seconds=int(self.cfg.idle_shutdown_seconds),
                         engine=self.cfg.engine,
@@ -1017,7 +1044,7 @@ class QwenFleetSupervisor:
                         acct,
                         sid,
                         tier_spec,
-                        router_url=self.cfg.router_url,
+                        router_url=worker_cb_url,
                         worker_key=self.cfg.worker_key,
                         idle_shutdown_seconds=int(self.cfg.idle_shutdown_seconds),
                         engine=self.cfg.engine,
@@ -1124,8 +1151,9 @@ class QwenFleetSupervisor:
             self._accrue_cu_burn(now)
             report = CycleReport(timestamp=now, active_requests=0, desired_runtimes=0, active_runtimes=len(self.runtimes))
 
-            # 1. List live Colab sessions matching strictly `session_prefix` (never touches LongCat!)
+            # 1. List live Colab sessions matching strictly `session_prefix` (never touches other workloads!)
             live_sessions_by_acct: Dict[str, Optional[set[str]]] = {}
+            external_busy_accounts: set[str] = set()
             prefix_match = f"{self.cfg.session_prefix}-"
             for acct in self.cfg.accounts:
                 if not acct.enabled or not self.is_account_enrolled(acct):
@@ -1133,19 +1161,33 @@ class QwenFleetSupervisor:
                 try:
                     listed = set(self.executor.list_sessions(acct))
                     live_sessions_by_acct[acct.account_id] = listed
+                    own_listed = 0
                     for sid in sorted(listed):
-                        if (sid == self.cfg.session_prefix or sid.startswith(prefix_match)) and sid not in self.runtimes:
-                            self.runtimes[sid] = ActiveRuntimeRecord(
-                                session_id=sid,
-                                node_id=sid,
-                                account_id=acct.account_id,
-                                gpu_tier="L4-24GB",
-                                started_at=now,
-                                last_busy_at=now - self.cfg.idle_shutdown_seconds,
-                                last_billed_at=now,
-                                adopted_orphan=True,
-                            )
-                            report.adopted_orphans.append(sid)
+                        is_own = sid == self.cfg.session_prefix or sid.startswith(prefix_match)
+                        if is_own:
+                            own_listed += 1
+                            if sid not in self.runtimes:
+                                self.runtimes[sid] = ActiveRuntimeRecord(
+                                    session_id=sid,
+                                    node_id=sid,
+                                    account_id=acct.account_id,
+                                    gpu_tier="L4-24GB",
+                                    started_at=now,
+                                    last_busy_at=now - self.cfg.idle_shutdown_seconds,
+                                    last_billed_at=now,
+                                    adopted_orphan=True,
+                                )
+                                report.adopted_orphans.append(sid)
+                        elif self.cfg.skip_accounts_with_external_sessions:
+                            external_busy_accounts.add(acct.account_id)
+                    if (
+                        self.cfg.skip_accounts_with_external_sessions
+                        and acct.account_id not in external_busy_accounts
+                        and hasattr(self.executor, "get_active_assignments")
+                    ):
+                        assigned = self.executor.get_active_assignments(acct)
+                        if assigned is not None and assigned > max(own_listed, self._active_count_for_account(acct.account_id)):
+                            external_busy_accounts.add(acct.account_id)
                 except Exception as exc:
                     live_sessions_by_acct[acct.account_id] = None
                     clean_err = redact_credentials(str(exc))
@@ -1235,7 +1277,9 @@ class QwenFleetSupervisor:
                 launched = False
                 for tier_id in self.cfg.gpu_priority:
                     tier_spec = GPU_TIER_SPECS[tier_id]
-                    eligible, skipped = self.select_eligible_accounts_for_tier(tier_spec, now)
+                    eligible, skipped = self.select_eligible_accounts_for_tier(
+                        tier_spec, now, external_busy_accounts=external_busy_accounts
+                    )
                     report.budget_skipped_accounts.extend(skipped)
                     if not eligible:
                         continue
@@ -1248,7 +1292,59 @@ class QwenFleetSupervisor:
             report.budget_skipped_accounts = sorted(set(report.budget_skipped_accounts))
             report.active_runtimes = len(self.runtimes)
             self.store.save(self.runtimes, self.budgets)
+            self._write_telemetry(now, report, external_busy_accounts)
             return report
+
+    def _write_telemetry(self, now: float, report: CycleReport, external_busy_accounts: set[str]) -> None:
+        if not self.cfg.telemetry_file:
+            return
+        try:
+            self.cfg.telemetry_file.parent.mkdir(parents=True, exist_ok=True)
+            accounts_out = []
+            for acct in self.cfg.accounts:
+                enrolled = self.is_account_enrolled(acct)
+                rec = self.budgets.get(acct.account_id)
+                active_sids = sorted(sid for sid, rt in self.runtimes.items() if rt.account_id == acct.account_id)
+                if not enrolled:
+                    state = "needs_oauth"
+                elif acct.account_id in external_busy_accounts:
+                    state = "busy_external"
+                elif rec and rec.cooldown_until > now:
+                    state = "cooldown"
+                else:
+                    state = "ready"
+                accounts_out.append(
+                    {
+                        "account_id": acct.account_id,
+                        "enabled": acct.enabled,
+                        "enrolled": enrolled,
+                        "state": state,
+                        "active_sessions": active_sids,
+                        "cu_used_today": round(rec.cu_used_today, 4) if rec else 0.0,
+                        "daily_cu_cap": acct.daily_cu_cap,
+                        "remaining_daily_cu": round(self.remaining_daily_cu(acct.account_id), 2),
+                        "last_balance_cu": rec.last_balance_cu if rec else None,
+                    }
+                )
+            payload = {
+                "version": 1,
+                "updated_at_utc": datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "session_prefix": self.cfg.session_prefix,
+                "active_requests": report.active_requests,
+                "desired_runtimes": report.desired_runtimes,
+                "active_runtimes": report.active_runtimes,
+                "warming": report.desired_runtimes > 0 and report.active_runtimes < report.desired_runtimes,
+                "gpu_priority": list(self.cfg.gpu_priority),
+                "enrolled_accounts": sum(1 for a in accounts_out if a["enrolled"]),
+                "total_accounts": len(accounts_out),
+                "last_errors": report.errors[-10:],
+                "accounts": accounts_out,
+            }
+            tmp = self.cfg.telemetry_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.cfg.telemetry_file)
+        except Exception as exc:
+            logger.warning("Failed to write telemetry file: %s", redact_credentials(str(exc)))
 
     def run_preflight(self) -> Dict[str, Any]:
         """Zero-CU preflight verifying router HMAC auth and OAuth account readiness."""
@@ -1278,6 +1374,7 @@ def load_supervisor_config(path: Path) -> SupervisorConfig:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     worker_key = (os.environ.get("QWEN_WORKER_KEY") or raw.get("worker_key") or "").strip()
     router_url = (os.environ.get("QWEN_ROUTER_URL") or raw.get("router_url") or "").strip()
+    worker_router_url = (os.environ.get("QWEN_WORKER_ROUTER_URL") or raw.get("worker_router_url") or "").strip()
     accounts: List[ColabAccountProfile] = []
     for item in raw.get("accounts") or []:
         accounts.append(
@@ -1295,6 +1392,7 @@ def load_supervisor_config(path: Path) -> SupervisorConfig:
         )
     return SupervisorConfig(
         router_url=router_url,
+        worker_router_url=worker_router_url,
         worker_key=worker_key,
         accounts=accounts,
         session_prefix=str(raw.get("session_prefix", "qwen4")),
@@ -1313,16 +1411,18 @@ def load_supervisor_config(path: Path) -> SupervisorConfig:
         account_cooldown_seconds=float(raw.get("account_cooldown_seconds", 300.0)),
         min_burst_hours=float(raw.get("min_burst_hours", 0.25)),
         state_file=Path(raw.get("state_file") or DEFAULT_STATE_FILE),
-        colab_bin=str(raw.get("colab_bin") or default_colab_bin()),
+        colab_bin=str(raw.get("colab_bin") or os.environ.get("COLAB_CLI_BIN") or default_colab_bin()),
         accounts_root=Path(raw["accounts_root"]) if raw.get("accounts_root") else None,
         egress_file=Path(raw["egress_file"]) if raw.get("egress_file") else None,
         auto_discover_accounts=bool(raw.get("auto_discover_accounts", False)),
         require_oauth_token_on_disk=bool(raw.get("require_oauth_token_on_disk", False)),
+        skip_accounts_with_external_sessions=bool(raw.get("skip_accounts_with_external_sessions", True)),
         default_daily_cu_cap=float(raw.get("default_daily_cu_cap", 120.0)),
         default_min_cu_reserve=float(raw.get("default_min_cu_reserve", 5.0)),
         default_max_concurrent_runtimes=int(raw.get("default_max_concurrent_runtimes", 1)),
         parallel_tier_probes=int(raw.get("parallel_tier_probes", 1)),
         telemetry_file=Path(raw["telemetry_file"]) if raw.get("telemetry_file") else None,
+        allow_partial_preflight=bool(raw.get("allow_partial_preflight", False)),
     )
 
 
@@ -1424,8 +1524,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
     p = argparse.ArgumentParser(description="Auto-Scaling Multi-Account Qwen4-35B Colab Fleet Supervisor")
     p.add_argument("--config", type=Path, default=None, help="Path to fleet JSON config.")
+    p.add_argument("--state-file", type=Path, default=None, help="Override supervisor state JSON path.")
+    p.add_argument("--telemetry-file", type=Path, default=None, help="Override live telemetry JSON path.")
     p.add_argument("--once", action="store_true", help="Run a single reconcile pass and exit.")
-    p.add_argument("--interval", type=float, default=30.0, help="Daemon poll interval seconds.")
+    p.add_argument("--interval", "--poll-interval-seconds", dest="interval", type=float, default=30.0, help="Daemon poll interval seconds.")
     p.add_argument("--preflight", action="store_true", help="Run zero-CU OAuth & Router auth preflight.")
     p.add_argument("--allow-partial-preflight", action="store_true")
     p.add_argument("--simulate-soak", action="store_true", help="Run zero-CU deterministic soak simulation.")
@@ -1441,7 +1543,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     cfg = load_supervisor_config(args.config)
     cfg.dry_run = bool(args.dry_run)
-    cfg.allow_partial_preflight = bool(args.allow_partial_preflight)
+    if args.allow_partial_preflight:
+        cfg.allow_partial_preflight = True
+    if args.state_file is not None:
+        cfg.state_file = args.state_file
+    if args.telemetry_file is not None:
+        cfg.telemetry_file = args.telemetry_file
     sup = QwenFleetSupervisor(cfg)
 
     if args.preflight:

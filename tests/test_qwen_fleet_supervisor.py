@@ -43,8 +43,8 @@ def test_supervisor_parallel_probe_stops_duplicate_winner_and_ignores_longcat_or
 
     class _DualWinExecutor:
         def list_sessions(self, account: ColabAccountProfile) -> List[str]:
-            # Include a LongCat session on acct-a — supervisor MUST ignore it!
-            return ["lc-colab-01"] if account.account_id == "acct-a" else []
+            # Include a LongCat session on acct-longcat — supervisor MUST ignore and skip it!
+            return ["lc-colab-01"] if account.account_id == "acct-longcat" else []
 
         def start_runtime(self, account: ColabAccountProfile, session_id: str, gpu_tier: GpuTierSpec, **_: Any) -> Tuple[bool, str]:
             started.append((account.account_id, session_id))
@@ -74,8 +74,9 @@ def test_supervisor_parallel_probe_stops_duplicate_winner_and_ignores_longcat_or
         router_url="http://127.0.0.1:8080",
         worker_key="worker-key-12345678",
         accounts=[
-            ColabAccountProfile("acct-a", tmp_path / "a", daily_cu_cap=100.0),
-            ColabAccountProfile("acct-b", tmp_path / "b", daily_cu_cap=100.0),
+            ColabAccountProfile("acct-longcat", tmp_path / "lc", daily_cu_cap=100.0, priority=10),
+            ColabAccountProfile("acct-a", tmp_path / "a", daily_cu_cap=100.0, priority=20),
+            ColabAccountProfile("acct-b", tmp_path / "b", daily_cu_cap=100.0, priority=30),
         ],
         session_prefix="qwen4",
         min_runtimes=0,
@@ -87,9 +88,11 @@ def test_supervisor_parallel_probe_stops_duplicate_winner_and_ignores_longcat_or
     rep = sup.reconcile_once()
 
     assert rep.adopted_orphans == []  # lc-colab-01 was untouched
+    assert "acct-longcat:busy_external_workload" in rep.budget_skipped_accounts
     assert len(rep.started) == 1
-    assert len(started) == 2  # both accounts probed in parallel
+    assert len(started) == 2  # both free accounts probed in parallel
     assert len(stopped) == 1  # duplicate winner immediately stopped
+    assert all(sid != "lc-colab-01" for _, sid in stopped)
 
 
 def test_watchdog_skips_accounts_busy_with_longcat_and_elects_single_winner(tmp_path: Path) -> None:
@@ -129,3 +132,70 @@ def test_watchdog_skips_accounts_busy_with_longcat_and_elects_single_winner(tmp_
     assert win is not None
     assert win.account.account_id in ("acct-free-1", "acct-free-2")
     assert len(stopped_sessions) == 1  # second concurrent winner released immediately
+
+
+def test_supervisor_skips_accounts_with_external_sessions_and_uses_worker_router_url(tmp_path: Path) -> None:
+    started: list[tuple[str, str, str]] = []
+
+    class _CoexistExecutor:
+        def list_sessions(self, account: ColabAccountProfile) -> list[str]:
+            if account.account_id == "acct-busy-ls":
+                return ["lc-colab-01"]
+            return []
+
+        def get_active_assignments(self, account: ColabAccountProfile) -> int:
+            if account.account_id == "acct-busy-assign":
+                return 1
+            return 0
+
+        def start_runtime(
+            self, account: ColabAccountProfile, session_id: str, gpu_tier: GpuTierSpec, **kwargs: object
+        ) -> tuple[bool, str]:
+            started.append((account.account_id, session_id, str(kwargs.get("router_url") or "")))
+            return True, "ok"
+
+        def stop_runtime(self, account: ColabAccountProfile, session_id: str) -> bool:
+            return True
+
+        def get_usage(self, account: ColabAccountProfile) -> dict[str, float]:
+            return {"balance_cu": 90.0}
+
+        def verify_oauth(self, account: ColabAccountProfile) -> tuple[bool, str]:
+            return True, "ok"
+
+    class _DemandRouter:
+        def get_fleet_status(self) -> RouterFleetSnapshot:
+            return RouterFleetSnapshot(active_requests=1, recent_requests_5m=1, workers=[])
+
+        def reclaim_worker(self, node_id: str, *, reason: str) -> dict[str, bool]:
+            return {"ok": True}
+
+        def verify_auth(self) -> tuple[bool, str]:
+            return True, "ok"
+
+    cfg = SupervisorConfig(
+        router_url="http://127.0.0.1:5989",
+        worker_router_url="https://api.example.com",
+        worker_key="test-worker-key-123456",
+        accounts=[
+            ColabAccountProfile("acct-busy-ls", tmp_path / "a1", priority=10),
+            ColabAccountProfile("acct-busy-assign", tmp_path / "a2", priority=20),
+            ColabAccountProfile("acct-free", tmp_path / "a3", priority=30),
+        ],
+        session_prefix="qwen4",
+        min_runtimes=0,
+        max_fleet_size=1,
+        parallel_tier_probes=1,
+        state_file=tmp_path / "state.json",
+        telemetry_file=tmp_path / "telemetry.json",
+    )
+    sup = QwenFleetSupervisor(cfg, executor=_CoexistExecutor(), router=_DemandRouter(), time_fn=lambda: 1_770_000_000.0)
+    rep = sup.reconcile_once()
+
+    assert len(started) == 1
+    assert started[0][0] == "acct-free"
+    assert started[0][1].startswith("qwen4-")
+    assert started[0][2] == "https://api.example.com"
+    assert "acct-busy-ls:busy_external_workload" in rep.budget_skipped_accounts
+    assert "acct-busy-assign:busy_external_workload" in rep.budget_skipped_accounts
+    assert (tmp_path / "telemetry.json").is_file()

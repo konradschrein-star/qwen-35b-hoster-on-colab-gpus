@@ -415,6 +415,7 @@ class FleetRegistry:
         active_reqs = sum(int(n["in_flight_requests"]) for n in healthy_nodes)
         total_capacity = sum(int(n["max_concurrency"]) for n in healthy_nodes)
         total_vram = round(sum(float(n["vram_total_gb"] or 0.0) for n in healthy_nodes), 2)
+        gpu_tiers = sorted({str(n["tier_id"]) for n in healthy_nodes if n.get("tier_id")})
         return {
             "ok": True,
             "timestamp": int(now),
@@ -424,6 +425,8 @@ class FleetRegistry:
             "recent_requests_5m": recent_5m,
             "total_capacity": total_capacity,
             "total_vram_gb": total_vram,
+            "gpu_tiers": gpu_tiers,
+            "warming": len(healthy_nodes) == 0 and recent_5m > 0,
             "nodes": nodes_out,
         }
 
