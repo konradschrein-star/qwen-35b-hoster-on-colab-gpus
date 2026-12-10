@@ -232,3 +232,123 @@ def test_subprocess_executor_uses_colab_sessions_and_usage_and_ignores_update_ba
     assert ex.get_active_assignments(acct) == 2
     assert seen_cmds[0][1] == "sessions"
     assert seen_cmds[1][1] == "usage"
+
+
+def test_supervisor_tier_503_backoff_skips_sold_out_tiers_and_emits_boot_stages(tmp_path: Path) -> None:
+    import json
+
+    now = [1_770_000_000.0]
+    probed_tiers: List[str] = []
+    live_sessions: List[str] = []
+    l4_should_fail = [False]
+
+    class _BackoffExecutor:
+        def list_sessions(self, account: ColabAccountProfile) -> List[str]:
+            return list(live_sessions)
+
+        def start_runtime(
+            self, account: ColabAccountProfile, session_id: str, gpu_tier: GpuTierSpec, **_: Any
+        ) -> Tuple[bool, str]:
+            probed_tiers.append(gpu_tier.tier_id)
+            if gpu_tier.tier_id in ("G4-BLACKWELL-96GB", "H100"):
+                return False, "start_session_failed: HTTP 503 Service Unavailable: cannot assign backend"
+            if gpu_tier.tier_id == "L4-24GB" and l4_should_fail[0]:
+                return False, "start_session_failed: HTTP 503 Service Unavailable: no backend"
+            live_sessions.append(session_id)
+            return True, "allocated"
+
+        def stop_runtime(self, account: ColabAccountProfile, session_id: str) -> bool:
+            if session_id in live_sessions:
+                live_sessions.remove(session_id)
+            return True
+
+        def get_usage(self, account: ColabAccountProfile) -> Dict[str, Optional[float]]:
+            return {"balance_cu": 100.0, "usage_rate_cu_hr": 0.0}
+
+        def verify_oauth(self, account: ColabAccountProfile) -> Tuple[bool, str]:
+            return True, "ok"
+
+    class _MutableRouter:
+        def __init__(self) -> None:
+            self.active_requests = 0
+            self.recent_5m = 0
+            self.workers: List[RouterWorkerSnapshot] = []
+
+        def get_fleet_status(self) -> RouterFleetSnapshot:
+            return RouterFleetSnapshot(self.active_requests, self.recent_5m, list(self.workers))
+
+        def reclaim_worker(self, node_id: str, *, reason: str) -> Dict[str, Any]:
+            return {"ok": True}
+
+        def verify_auth(self) -> Tuple[bool, str]:
+            return True, "ok"
+
+    telem_path = tmp_path / "telemetry.json"
+    router = _MutableRouter()
+    cfg = SupervisorConfig(
+        router_url="http://127.0.0.1:5989",
+        worker_key="worker-key-12345678",
+        accounts=[ColabAccountProfile("acct-1", tmp_path / "a1", daily_cu_cap=100.0, max_concurrent_runtimes=2)],
+        gpu_priority=("G4-BLACKWELL-96GB", "H100", "L4-24GB"),
+        min_runtimes=0,
+        max_fleet_size=2,
+        requests_per_runtime=1,
+        max_starts_per_cycle=1,
+        tier_503_backoff_seconds=600.0,
+        state_file=tmp_path / "state.json",
+        telemetry_file=telem_path,
+    )
+    sup = QwenFleetSupervisor(cfg, executor=_BackoffExecutor(), router=router, time_fn=lambda: now[0])
+
+    # 1. Idle -> boot_stage == "idle"
+    sup.reconcile_once()
+    t0 = json.loads(telem_path.read_text(encoding="utf-8"))
+    assert t0["boot_stage"] == "idle"
+    assert t0["warming"] is False
+
+    # 2. First activation: G4 & H100 return 503 (backed off), L4 wins -> bootstrapping_runtime
+    router.active_requests = 1
+    router.recent_5m = 1
+    r1 = sup.reconcile_once()
+    assert len(r1.started) == 1
+    assert r1.started[0]["gpu_tier"] == "L4-24GB"
+    assert probed_tiers == ["G4-BLACKWELL-96GB", "H100", "L4-24GB"]
+    t1 = json.loads(telem_path.read_text(encoding="utf-8"))
+    assert t1["boot_stage"] == "bootstrapping_runtime"
+    assert t1["warming"] is True
+    assert t1["boot_tier"] == "L4-24GB"
+    assert set(t1["backed_off_tiers"]) == {"G4-BLACKWELL-96GB", "H100"}
+
+    # 3. Second activation 60s later: backed-off G4 & H100 are skipped; L4 is probed FIRST!
+    now[0] += 60.0
+    probed_tiers.clear()
+    router.active_requests = 2
+    router.recent_5m = 2
+    r2 = sup.reconcile_once()
+    assert len(r2.started) == 1
+    assert probed_tiers == ["L4-24GB"]
+
+    # 4. Worker comes healthy -> boot_stage == "ready", warming == False
+    router.workers = [
+        RouterWorkerSnapshot(
+            node_id=r1.started[0]["session_id"],
+            healthy=True,
+            is_active=True,
+            in_flight_requests=0,
+            heartbeat_age_ms=100.0,
+        )
+    ]
+    sup.reconcile_once()
+    t3 = json.loads(telem_path.read_text(encoding="utf-8"))
+    assert t3["boot_stage"] == "ready"
+    assert t3["warming"] is False
+
+    # 5. If L4 also fails while G4/H100 are backed off, supervisor still falls back to backed-off tiers (no deadlock)
+    live_sessions.clear()
+    router.workers.clear()
+    sup.runtimes.clear()
+    probed_tiers.clear()
+    l4_should_fail[0] = True
+    router.active_requests = 1
+    sup.reconcile_once()
+    assert probed_tiers == ["L4-24GB", "G4-BLACKWELL-96GB", "H100"]

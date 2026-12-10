@@ -39,6 +39,7 @@ import subprocess
 import tarfile
 import tempfile
 import textwrap
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -75,6 +76,16 @@ ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
 
 SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
 ProxyProbeFn = Callable[[str, Optional[str]], str]
+
+DEFAULT_PROXY_VERIFY_CACHE_TTL_SECONDS = 300.0
+_PROXY_VERIFY_CACHE_LOCK = threading.Lock()
+_PROXY_VERIFY_CACHE: Dict[Tuple[str, str, Optional[str], int], Tuple[float, str]] = {}
+
+
+def clear_proxy_verify_cache() -> None:
+    """Clear the process-wide proxy egress verification TTL cache."""
+    with _PROXY_VERIFY_CACHE_LOCK:
+        _PROXY_VERIFY_CACHE.clear()
 
 
 def _validate_session_name(session: str) -> str:
@@ -306,6 +317,7 @@ class QwenColabFleetManager:
         colab_home_root: Optional[Path] = None,
         proxy_probe_fn: Optional[ProxyProbeFn] = None,
         verify_proxy: bool = True,
+        proxy_verify_cache_ttl_seconds: float = DEFAULT_PROXY_VERIFY_CACHE_TTL_SECONDS,
     ) -> None:
         self.colab_bin = colab_bin or default_colab_bin()
         self.runner: SubprocessRunner = runner or _default_runner
@@ -318,6 +330,7 @@ class QwenColabFleetManager:
         self.colab_home_root = Path(colab_home_root) if colab_home_root is not None else DEFAULT_COLAB_HOME_ROOT
         self.proxy_probe_fn: ProxyProbeFn = proxy_probe_fn or _default_proxy_probe
         self.verify_proxy = verify_proxy
+        self.proxy_verify_cache_ttl_seconds = max(0.0, float(proxy_verify_cache_ttl_seconds))
         self.isolated_home: Optional[Path] = None
         self.proxy_url: Optional[str] = None
         self.expected_exit_ip: Optional[str] = None
@@ -414,8 +427,19 @@ class QwenColabFleetManager:
             return None
         if self._proxy_verified or not self.verify_proxy:
             return self.expected_exit_ip
+        now = float(self.time_fn())
+        cache_key = (self.account or "", self.proxy_url, self.expected_exit_ip, id(self.proxy_probe_fn))
+        if self.proxy_verify_cache_ttl_seconds > 0.0:
+            with _PROXY_VERIFY_CACHE_LOCK:
+                cached = _PROXY_VERIFY_CACHE.get(cache_key)
+                if cached is not None and cached[0] > now:
+                    self._proxy_verified = True
+                    return cached[1]
         observed = self.proxy_probe_fn(self.proxy_url, self.expected_exit_ip)
         self._proxy_verified = True
+        if self.proxy_verify_cache_ttl_seconds > 0.0:
+            with _PROXY_VERIFY_CACHE_LOCK:
+                _PROXY_VERIFY_CACHE[cache_key] = (now + self.proxy_verify_cache_ttl_seconds, observed)
         logger.info("Verified account '%s' egress IP %s via %s", self.account, observed, redact_proxy_url(self.proxy_url))
         return observed
 

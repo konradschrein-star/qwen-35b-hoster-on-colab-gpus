@@ -241,6 +241,7 @@ class SupervisorConfig:
     heartbeat_stale_seconds: float = 90.0
     startup_grace_seconds: float = 600.0
     account_cooldown_seconds: float = 300.0
+    tier_503_backoff_seconds: float = 600.0
     min_burst_hours: float = 0.25
     state_file: Path = DEFAULT_STATE_FILE
     colab_bin: str = ""
@@ -861,6 +862,10 @@ class QwenFleetSupervisor:
         self.runtimes, self.budgets = self.store.load()
         self._accounts_by_id: Dict[str, ColabAccountProfile] = {a.account_id: a for a in cfg.accounts}
         self._enrolled_ids: set[str] = set()
+        self._tier_503_backoff_until: Dict[str, float] = {}
+        self._boot_stage: str = "idle"
+        self._boot_started_at: Optional[float] = None
+        self._boot_tier: Optional[str] = None
         self.refresh_accounts_and_egress()
         self._ensure_account_budgets()
 
@@ -998,6 +1003,8 @@ class QwenFleetSupervisor:
         worker_cb_url = self.cfg.worker_router_url or self.cfg.router_url
 
         if self.cfg.dry_run or self.cfg.parallel_tier_probes <= 1 or len(candidates) == 1:
+            failures = 0
+            capacity_503_failures = 0
             for acct in candidates:
                 sid = self._reserve_session_ids(1)[0]
                 if self.cfg.dry_run:
@@ -1015,6 +1022,7 @@ class QwenFleetSupervisor:
                         model_id=self.cfg.model_id,
                     )
                 if ok:
+                    self._tier_503_backoff_until.pop(tier_spec.tier_id, None)
                     self.runtimes[sid] = ActiveRuntimeRecord(
                         session_id=sid,
                         node_id=sid,
@@ -1029,13 +1037,27 @@ class QwenFleetSupervisor:
                     )
                     return True
                 clean = redact_credentials(msg)
+                failures += 1
+                if TRANSIENT_CAPACITY_RE.search(clean) and not HARD_AUTH_ERR_RE.search(clean):
+                    capacity_503_failures += 1
                 if should_cooldown_account(clean):
                     self.budgets[acct.account_id].cooldown_until = max(
                         self.budgets[acct.account_id].cooldown_until, now + self.cfg.account_cooldown_seconds
                     )
+            if failures > 0 and capacity_503_failures == failures and self.cfg.tier_503_backoff_seconds > 0:
+                self._tier_503_backoff_until[tier_spec.tier_id] = now + self.cfg.tier_503_backoff_seconds
+                logger.info(
+                    "GPU tier '%s' returned capacity unavailable (%d/%d); backing off for %.0fs",
+                    tier_spec.tier_id,
+                    capacity_503_failures,
+                    failures,
+                    self.cfg.tier_503_backoff_seconds,
+                )
             return False
 
         wave_size = max(1, int(self.cfg.parallel_tier_probes))
+        total_failures = 0
+        total_capacity_503_failures = 0
         for offset in range(0, len(candidates), wave_size):
             batch = candidates[offset : offset + wave_size]
             sids = self._reserve_session_ids(len(batch))
@@ -1082,12 +1104,17 @@ class QwenFleetSupervisor:
                         pass
 
             for acct, _sid, ok, detail in results:
-                if not ok and should_cooldown_account(detail):
-                    self.budgets[acct.account_id].cooldown_until = max(
-                        self.budgets[acct.account_id].cooldown_until, now + self.cfg.account_cooldown_seconds
-                    )
+                if not ok:
+                    total_failures += 1
+                    if TRANSIENT_CAPACITY_RE.search(detail) and not HARD_AUTH_ERR_RE.search(detail):
+                        total_capacity_503_failures += 1
+                    if should_cooldown_account(detail):
+                        self.budgets[acct.account_id].cooldown_until = max(
+                            self.budgets[acct.account_id].cooldown_until, now + self.cfg.account_cooldown_seconds
+                        )
 
             if winner:
+                self._tier_503_backoff_until.pop(tier_spec.tier_id, None)
                 w_acct: ColabAccountProfile = winner["account"]
                 w_sid: str = winner["session_id"]
                 self.runtimes[w_sid] = ActiveRuntimeRecord(
@@ -1103,6 +1130,15 @@ class QwenFleetSupervisor:
                     {"session_id": w_sid, "account_id": w_acct.account_id, "gpu_tier": tier_spec.tier_id, "detail": winner["detail"]}
                 )
                 return True
+        if total_failures > 0 and total_capacity_503_failures == total_failures and self.cfg.tier_503_backoff_seconds > 0:
+            self._tier_503_backoff_until[tier_spec.tier_id] = now + self.cfg.tier_503_backoff_seconds
+            logger.info(
+                "GPU tier '%s' returned capacity unavailable (%d/%d); backing off for %.0fs",
+                tier_spec.tier_id,
+                total_capacity_503_failures,
+                total_failures,
+                self.cfg.tier_503_backoff_seconds,
+            )
         return False
 
     def _enforce_hard_safety_limits(
@@ -1275,11 +1311,18 @@ class QwenFleetSupervisor:
             )
 
             # 5. Scale up across priority GPU tiers & multi-account OAuth pool
+            healthy_workers = sum(1 for w in fleet.workers if w.healthy and w.is_active)
             needed = max(0, desired - len(self.runtimes))
             starts_this_cycle = min(needed, self.cfg.max_starts_per_cycle)
+            if starts_this_cycle > 0 and self._boot_started_at is None:
+                self._boot_started_at = now
             for _ in range(starts_this_cycle):
                 launched = False
-                for tier_id in self.cfg.gpu_priority:
+                # Skip tiers recently returning 503 capacity unavailable first; fall back to them only if all non-backed-off tiers fail.
+                active_tiers = [t for t in self.cfg.gpu_priority if self._tier_503_backoff_until.get(t, 0.0) <= now]
+                backed_off_tiers = [t for t in self.cfg.gpu_priority if self._tier_503_backoff_until.get(t, 0.0) > now]
+                ordered_tiers = active_tiers + backed_off_tiers
+                for tier_id in ordered_tiers:
                     tier_spec = GPU_TIER_SPECS[tier_id]
                     eligible, skipped = self.select_eligible_accounts_for_tier(
                         tier_spec, now, external_busy_accounts=external_busy_accounts
@@ -1287,19 +1330,51 @@ class QwenFleetSupervisor:
                     report.budget_skipped_accounts.extend(skipped)
                     if not eligible:
                         continue
+                    self._boot_stage = "allocating_gpu"
+                    self._boot_tier = tier_spec.tier_id
+                    report.active_runtimes = len(self.runtimes)
+                    self._write_telemetry(now, report, external_busy_accounts, healthy_workers=healthy_workers)
                     if self._attempt_tier_launch(tier_spec, eligible, now, report):
                         launched = True
+                        self._boot_stage = "bootstrapping_runtime"
+                        self._boot_tier = tier_spec.tier_id
                         break
                 if not launched:
                     break
 
+            if healthy_workers > 0:
+                self._boot_stage = "ready"
+                if self._boot_tier is None and self.runtimes:
+                    self._boot_tier = next(iter(self.runtimes.values())).gpu_tier
+            elif len(self.runtimes) > 0:
+                self._boot_stage = "bootstrapping_runtime"
+                first_rt = min(self.runtimes.values(), key=lambda r: r.started_at)
+                if self._boot_started_at is None:
+                    self._boot_started_at = first_rt.started_at
+                self._boot_tier = first_rt.gpu_tier
+            elif desired > 0:
+                self._boot_stage = "allocating_gpu"
+                if self._boot_started_at is None:
+                    self._boot_started_at = now
+            else:
+                self._boot_stage = "idle"
+                self._boot_started_at = None
+                self._boot_tier = None
+
             report.budget_skipped_accounts = sorted(set(report.budget_skipped_accounts))
             report.active_runtimes = len(self.runtimes)
             self.store.save(self.runtimes, self.budgets)
-            self._write_telemetry(now, report, external_busy_accounts)
+            self._write_telemetry(now, report, external_busy_accounts, healthy_workers=healthy_workers)
             return report
 
-    def _write_telemetry(self, now: float, report: CycleReport, external_busy_accounts: set[str]) -> None:
+    def _write_telemetry(
+        self,
+        now: float,
+        report: CycleReport,
+        external_busy_accounts: set[str],
+        *,
+        healthy_workers: int = 0,
+    ) -> None:
         if not self.cfg.telemetry_file:
             return
         try:
@@ -1330,6 +1405,17 @@ class QwenFleetSupervisor:
                         "last_balance_cu": rec.last_balance_cu if rec else None,
                     }
                 )
+            warming = (report.desired_runtimes > 0 or report.active_runtimes > 0) and healthy_workers == 0
+            boot_started_iso = (
+                datetime.datetime.fromtimestamp(self._boot_started_at, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if self._boot_started_at is not None
+                else None
+            )
+            boot_elapsed_s = (
+                max(0, int(now - self._boot_started_at))
+                if self._boot_started_at is not None and self._boot_stage in ("allocating_gpu", "bootstrapping_runtime")
+                else 0
+            )
             payload = {
                 "version": 1,
                 "updated_at_utc": datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1337,7 +1423,13 @@ class QwenFleetSupervisor:
                 "active_requests": report.active_requests,
                 "desired_runtimes": report.desired_runtimes,
                 "active_runtimes": report.active_runtimes,
-                "warming": report.desired_runtimes > 0 and report.active_runtimes < report.desired_runtimes,
+                "healthy_workers": healthy_workers,
+                "warming": warming,
+                "boot_stage": self._boot_stage,
+                "boot_started_at_utc": boot_started_iso,
+                "boot_elapsed_seconds": boot_elapsed_s,
+                "boot_tier": self._boot_tier,
+                "backed_off_tiers": sorted(t for t, until in self._tier_503_backoff_until.items() if until > now),
                 "gpu_priority": list(self.cfg.gpu_priority),
                 "enrolled_accounts": sum(1 for a in accounts_out if a["enrolled"]),
                 "total_accounts": len(accounts_out),
@@ -1413,6 +1505,7 @@ def load_supervisor_config(path: Path) -> SupervisorConfig:
         heartbeat_stale_seconds=float(raw.get("heartbeat_stale_seconds", 90.0)),
         startup_grace_seconds=float(raw.get("startup_grace_seconds", 600.0)),
         account_cooldown_seconds=float(raw.get("account_cooldown_seconds", 300.0)),
+        tier_503_backoff_seconds=float(raw.get("tier_503_backoff_seconds", 600.0)),
         min_burst_hours=float(raw.get("min_burst_hours", 0.25)),
         state_file=Path(raw.get("state_file") or DEFAULT_STATE_FILE),
         colab_bin=str(raw.get("colab_bin") or os.environ.get("COLAB_CLI_BIN") or default_colab_bin()),

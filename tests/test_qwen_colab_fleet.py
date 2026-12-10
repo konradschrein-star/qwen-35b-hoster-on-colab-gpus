@@ -141,3 +141,37 @@ def test_reap_respects_qwen4_prefix_and_never_touches_longcat_sessions(tmp_path:
     assert res["reaped"][0]["reason"] == "idle_timeout"
     assert stopped == ["qwen4-idle-01"]
     assert "longcat-prod-01" not in stopped
+
+
+def test_proxy_verification_uses_ttl_cache_across_managers(tmp_path: Path) -> None:
+    from qwen_colab_fleet import clear_proxy_verify_cache
+
+    clear_proxy_verify_cache()
+    now = [1000.0]
+    probe_calls: List[str] = []
+
+    def fake_probe(proxy_url: str, expected_ip: Optional[str] = None) -> str:
+        probe_calls.append(proxy_url)
+        return "203.0.113.10"
+
+    def make_mgr() -> QwenColabFleetManager:
+        m = QwenColabFleetManager(
+            colab_bin="colab",
+            state_file=tmp_path / "fleet_state.json",
+            time_fn=lambda: now[0],
+            proxy_probe_fn=fake_probe,
+            verify_proxy=True,
+            proxy_verify_cache_ttl_seconds=300.0,
+        )
+        m.account = "acct-cache"
+        m.proxy_url = "http://user:pass@proxy.example.com:8080"
+        m.expected_exit_ip = "203.0.113.10"
+        return m
+
+    assert make_mgr().ensure_proxy_egress_verified() == "203.0.113.10"
+    assert make_mgr().ensure_proxy_egress_verified() == "203.0.113.10"
+    assert len(probe_calls) == 1  # second manager hit 300s TTL cache
+
+    now[0] += 301.0
+    assert make_mgr().ensure_proxy_egress_verified() == "203.0.113.10"
+    assert len(probe_calls) == 2  # re-verified after TTL expiry
