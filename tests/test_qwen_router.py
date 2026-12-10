@@ -302,3 +302,60 @@ def test_router_explicit_activation_prevents_unpaid_cold_boot() -> None:
         r_act2 = client.post("/fleet/activate", headers=hdrs)
         assert r_act2.status_code == 200
         assert r_act2.json()["already_warming"] is True
+
+
+def test_router_prefers_dedicated_cloud_gpu_over_colab_at_equal_load() -> None:
+    worker_key = "prio-secret-worker-key-123456"
+    now_ts = 1_770_000_000.0
+    hits: List[str] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        hits.append(request.url.host)
+        return httpx.Response(
+            200,
+            json={"id": "chatcmpl-p1", "choices": [{"message": {"role": "assistant", "content": "OK"}}]},
+        )
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+    cfg = RouterConfig(
+        worker_key=worker_key,
+        client_api_keys=("client-key-1",),
+        heartbeat_ttl_seconds=60.0,
+        allow_private_worker_urls=True,
+    )
+    app = create_router_app(cfg, http_client=mock_client, time_fn=lambda: now_ts)
+
+    with TestClient(app) as client:
+        for body in (
+            {
+                "node_id": "qwen4-colab-h100",
+                "provider": "colab",
+                "tunnel_url": "https://colab-burst.trycloudflare.com",
+                "worker_api_key": "secret-a",
+                "vram_total_gb": 80.0,
+                "max_concurrency": 2,
+            },
+            {
+                "node_id": "cloud-runpod-l40s",
+                "provider": "dedicated",
+                "tunnel_url": "https://runpod-worker.example.com",
+                "worker_api_key": "secret-b",
+                "vram_total_gb": 48.0,
+                "max_concurrency": 2,
+            },
+        ):
+            raw = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            hdrs = _hmac_headers(worker_key, "POST", "/v1/internal/qwen/worker/register", body, ts=int(now_ts))
+            assert client.post("/v1/internal/qwen/worker/register", content=raw, headers=hdrs).status_code == 200
+
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer client-key-1"},
+            json={"model": "qwen4-35b-obliterated", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 200
+        assert resp.headers["X-Qwen-Colab-Node"] == "cloud-runpod-l40s"
+        assert hits == ["runpod-worker.example.com"]
+        summary = client.get("/fleet/summary", headers={"Authorization": "Bearer client-key-1"}).json()
+        providers = {n["id"]: n["provider"] for n in summary["nodes"]}
+        assert providers == {"qwen4-colab-h100": "colab", "cloud-runpod-l40s": "dedicated"}

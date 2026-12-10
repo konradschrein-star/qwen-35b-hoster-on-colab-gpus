@@ -202,6 +202,7 @@ class ColabWorkerNode:
     label: str
     tunnel_url: str
     worker_api_key: str = ""
+    provider: str = "colab"
     engine: str = "llama_cpp"
     quant: str = "Q4_K_M"
     model_id: str = DEFAULT_MODEL_ID
@@ -271,6 +272,7 @@ class ColabWorkerNode:
         return {
             "id": self.node_id,
             "label": self.label,
+            "provider": self.provider,
             "mode": mode,
             "healthy": routable,
             "is_active": not self.reclaimed,
@@ -348,11 +350,13 @@ class FleetRegistry:
         with self._lock:
             existing = self._nodes.get(node_id)
             if existing is None:
+                raw_provider = str(payload.get("provider") or "colab").strip().lower() or "colab"
                 node = ColabWorkerNode(
                     node_id=node_id,
-                    label=str(payload.get("label") or f"Colab Qwen4 ({node_id})"),
+                    label=str(payload.get("label") or f"Qwen4 GPU ({node_id})"),
                     tunnel_url=tunnel_url,
                     worker_api_key=str(payload.get("worker_api_key") or ""),
+                    provider=raw_provider,
                     engine=str(payload.get("engine") or "llama_cpp"),
                     quant=str(payload.get("quant") or "Q4_K_M"),
                     model_id=str(payload.get("model_id") or DEFAULT_MODEL_ID),
@@ -380,6 +384,8 @@ class FleetRegistry:
             existing.tunnel_url = tunnel_url
             if payload.get("label"):
                 existing.label = str(payload["label"])
+            if payload.get("provider"):
+                existing.provider = str(payload["provider"]).strip().lower() or existing.provider
             if "worker_api_key" in payload and payload["worker_api_key"]:
                 existing.worker_api_key = str(payload["worker_api_key"])
             existing.engine = str(payload.get("engine") or existing.engine)
@@ -466,10 +472,12 @@ class FleetRegistry:
                     tunnel_hub=self.tunnel_hub,
                 )
             ]
-            # Prefer least loaded relative to concurrency, then highest VRAM GPU (G4/H100/A100 before L4)
+            # Prefer least loaded relative to concurrency, then dedicated/cloud providers over burst Colab,
+            # then highest VRAM GPU (G4/H100/A100 before L4).
             cands.sort(
                 key=lambda n: (
                     n.effective_in_flight / float(max(1, n.max_concurrency)),
+                    0 if n.provider in ("dedicated", "runpod", "cloud", "bare_metal", "vast") else 1,
                     n.effective_in_flight,
                     -(n.vram_total_gb or 0.0),
                     n.node_id,

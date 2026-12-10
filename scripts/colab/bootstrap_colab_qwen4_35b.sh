@@ -88,6 +88,14 @@ while [[ $# -gt 0 ]]; do
       QWEN_MODEL_ID="${1#*=}"
       shift
       ;;
+    --model-dir)
+      LOCAL_MODELS_DIR="$2"
+      shift 2
+      ;;
+    --model-dir=*)
+      LOCAL_MODELS_DIR="${1#*=}"
+      shift
+      ;;
     --router-url)
       ROUTER_URL="$2"
       shift 2

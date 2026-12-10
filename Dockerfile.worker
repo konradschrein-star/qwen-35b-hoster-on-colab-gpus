@@ -1,0 +1,29 @@
+# Dedicated Linux CUDA GPU Worker for OBLITERATUS/Qwen4-35B-A3B-OBLITERATED
+# Deploy on Runpod, Vast.ai, Lambda, or any NVIDIA Docker host (24GB-96GB VRAM).
+# Connects outbound over authenticated Reverse WebSocket Tunnel (zero exposed inbound ports).
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    QWEN_WORKER_PROVIDER=dedicated \
+    QWEN_MODEL_DIR=/workspace/models \
+    ENABLE_CLOUDFLARED=0 \
+    IDLE_UNASSIGN_SECONDS=0 \
+    MAX_SESSION_TTL_SECONDS=0 \
+    UNHEALTHY_UNASSIGN_SECONDS=0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash ca-certificates curl git libgomp1 python3 python3-pip python3-venv tar zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY services/qwen-colab-worker /app/services/qwen-colab-worker
+COPY scripts/colab/bootstrap_colab_qwen4_35b.sh /app/scripts/colab/bootstrap_colab_qwen4_35b.sh
+COPY scripts/cloud/start_cloud_gpu_worker.sh /app/scripts/cloud/start_cloud_gpu_worker.sh
+
+RUN chmod +x /app/scripts/colab/bootstrap_colab_qwen4_35b.sh /app/scripts/cloud/start_cloud_gpu_worker.sh \
+    && pip3 install --no-cache-dir huggingface_hub hf_transfer websockets
+
+VOLUME ["/workspace/models"]
+
+ENTRYPOINT ["/app/scripts/cloud/start_cloud_gpu_worker.sh"]

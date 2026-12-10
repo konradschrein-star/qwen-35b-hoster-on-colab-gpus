@@ -833,6 +833,7 @@ class QwenColabBridge:
         payload: Dict[str, Any] = {
             "node_id": self.cfg.node_id,
             "label": self.cfg.label,
+            "provider": (os.environ.get("QWEN_WORKER_PROVIDER") or "colab").strip().lower() or "colab",
             "state": state,
             "ready": bool(probe.get("ready")),
             "updated_at": int(self.time_fn()),
