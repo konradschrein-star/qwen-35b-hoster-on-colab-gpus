@@ -624,6 +624,8 @@ def create_router_app(
             }
             if request.headers.get("anthropic-version"):
                 fwd_headers["anthropic-version"] = request.headers["anthropic-version"]
+            if request.headers.get("anthropic-beta"):
+                fwd_headers["anthropic-beta"] = request.headers["anthropic-beta"]
             if node.worker_api_key:
                 fwd_headers["Authorization"] = f"Bearer {node.worker_api_key}"
                 fwd_headers["x-api-key"] = node.worker_api_key

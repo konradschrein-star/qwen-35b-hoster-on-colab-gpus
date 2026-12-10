@@ -24,11 +24,11 @@ This hoster solves all of that automatically:
 
 | Colab GPU | VRAM | Host RAM | Default Engine & Quant | PLE Offload | `-ncmoe` | Context | Concurrent Slots | Optional `vLLM` BF16+Vision |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| **G4 Blackwell (`G4`)** | `96 GB` | `~170 GB` | `llama_cpp` `Q8_0` (`59.1 GB`) | CPU RAM | `0` | `131,072` | `4` | Supported (`NVFP4` KV + MTP) |
-| **H100 (`H100`)** | `80 GB` | `~167 GB` | `llama_cpp` `Q8_0` (`59.1 GB`) | CPU RAM | `0` | `131,072` | `4` | Supported (`NVFP4` KV + MTP) |
-| **A100 80GB (`A100 --high-mem`)** | `80 GB` | `~167 GB` | `llama_cpp` `Q8_0` (`59.1 GB`) | CPU RAM | `0` | `131,072` | `4` | Supported (`auto` KV + MTP) |
-| **A100 40GB (`A100`)** | `40 GB` | `~83.5 GB` | `llama_cpp` `Q4_K_M` (`35.5 GB`) | CPU RAM | `0` | `65,536` | `2` | Use `llama_cpp` |
-| **L4 (`L4`)** | `24 GB` | `~53 GB` | `llama_cpp` `Q4_K_M` (`35.5 GB`) | CPU RAM (lazy) | `16` (`2 GiB` cache) | `32,768` | `2` | Use `llama_cpp` |
+| **G4 Blackwell (`G4`)** | `96 GB` | `~170 GB` | `llama_cpp` `Q8_0` (`59.1 GB`) | CPU RAM | `0` | `262,144` | `4` | Supported (`NVFP4` KV + MTP) |
+| **H100 (`H100`)** | `80 GB` | `~167 GB` | `llama_cpp` `Q8_0` (`59.1 GB`) | CPU RAM | `0` | `262,144` | `4` | Supported (`NVFP4` KV + MTP) |
+| **A100 80GB (`A100 --high-mem`)** | `80 GB` | `~167 GB` | `llama_cpp` `Q8_0` (`59.1 GB`) | CPU RAM | `0` | `262,144` | `4` | Supported (`auto` KV + MTP) |
+| **A100 40GB (`A100`)** | `40 GB` | `~83.5 GB` | `llama_cpp` `Q4_K_M` (`35.5 GB`) | CPU RAM | `0` | `131,072` | `2` | Use `llama_cpp` |
+| **L4 (`L4`)** | `24 GB` | `~53 GB` | `llama_cpp` `Q4_K_M` (`35.5 GB`) | CPU RAM (lazy) | `16` (`2 GiB` cache) | `65,536` | `1` | Use `llama_cpp` |
 | **T4 High-RAM (`T4`, experimental)** | `15 GB` | `~51 GB` | `llama_cpp` `Q4_K_M` (`ALLOW_T4_EXPERIMENTAL=1`) | CPU RAM (lazy) | `34` (`1 GiB` cache) | `16,384` | `1` | Unsupported |
 
 ---
@@ -130,10 +130,34 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-#### Claude Code / Anthropic API (via `llama-server` `/v1/messages`)
+#### Coding Agent Harnesses (**Pi**, **OpenCode**, & **Claude Code**)
+
+Install all three coding agent CLIs:
+
 ```bash
-export ANTHROPIC_BASE_URL="https://qwen.yourdomain.com"
-export ANTHROPIC_API_KEY="konrad-api-key"
+npm install -g @earendil-works/pi-coding-agent opencode-ai @anthropic-ai/claude-code
+```
+
+Verify installation & configure Pi (`~/.pi/agent/models.json`) and OpenCode (`~/.config/opencode/opencode.json`) in one shot:
+
+```bash
+python3 scripts/qwen_agent.py doctor --base-url https://qwen.yourdomain.com --api-key "$QWEN_API_KEY"
+python3 scripts/qwen_agent.py setup-all --base-url https://qwen.yourdomain.com --api-key "$QWEN_API_KEY"
+```
+
+Launch any of the 3 harnesses interactively (or headless with `--prompt "..."`, or auto-discovering a running Colab session with `--session qwen4-01`):
+
+```bash
+# 1. Pi (<1K prompt, OBLITERATUS per-thinking-level sampling, fastest with Qwen4-35B)
+python3 scripts/qwen_agent.py pi --base-url https://qwen.yourdomain.com --api-key "$QWEN_API_KEY"
+
+# 2. OpenCode (batteries-included model-agnostic coding agent; headless via `opencode run`)
+python3 scripts/qwen_agent.py opencode --base-url https://qwen.yourdomain.com --api-key "$QWEN_API_KEY"
+
+# 3. Claude Code (native /v1/messages + /v1/messages/count_tokens, KV-cache safe headers)
+python3 scripts/qwen_agent.py claude --base-url https://qwen.yourdomain.com --api-key "$QWEN_API_KEY"
+# Optional `--bare` skips Claude.ai keychain OAuth / hooks completely:
+python3 scripts/qwen_agent.py claude --bare --base-url https://qwen.yourdomain.com --api-key "$QWEN_API_KEY"
 ```
 
 ---
