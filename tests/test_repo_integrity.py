@@ -33,6 +33,23 @@ def test_colab_notebook_is_valid_nbformat4_and_all_code_cells_parse() -> None:
         ast.parse(src, filename=f"notebook_cell_{idx}.py")
 
 
+def test_qwen_agent_launcher_builders() -> None:
+    import sys
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    from qwen_agent import build_claude_code_env, build_opencode_config  # noqa: E402
+
+    env = build_claude_code_env(base_url="https://qwen.example.com/v1", api_key="k123", model="qwen4-35b", base_env={})
+    assert env["ANTHROPIC_BASE_URL"] == "https://qwen.example.com"
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "k123"
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "qwen4-35b"
+    assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+
+    oc = build_opencode_config(base_url="https://qwen.example.com", model="qwen4-35b")
+    assert oc["model"] == "qwen4-colab/qwen4-35b"
+    assert oc["provider"]["qwen4-colab"]["options"]["baseURL"] == "https://qwen.example.com/v1"
+
+
 def test_zero_secrets_or_proprietary_leaks_across_public_repo() -> None:
     hits: list[str] = []
     for path in REPO_ROOT.rglob("*"):

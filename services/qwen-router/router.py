@@ -687,6 +687,10 @@ def create_router_app(
     async def anthropic_messages(request: Request) -> Response:
         return await _proxy_inference(request, "/v1/messages")
 
+    @app.post("/v1/messages/count_tokens")
+    async def anthropic_count_tokens(request: Request) -> Response:
+        return await _proxy_inference(request, "/v1/messages/count_tokens")
+
     return app
 
 

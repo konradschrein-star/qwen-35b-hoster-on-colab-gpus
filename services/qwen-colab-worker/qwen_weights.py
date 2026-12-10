@@ -427,7 +427,8 @@ def detect_qwen4_gpu_profile(
                 vllm_gpu_memory_utilization=0.92 if eff_vram >= 88.0 else 0.94,
             )
 
-        # Default fast path on >=70 GiB GPUs: llama-server Q8_0 (59 GB download, ~38 GB VRAM w/ PLE on CPU -> 60-90s boot!)
+        # Default fast path on >=70 GiB GPUs: llama-server Q8_0 (59 GB download, ~38 GB VRAM w/ PLE on CPU).
+        # Qwen4 has 3:1 Gated DeltaNet + Sparse Attention (only 10 attention layers, 2 KV heads), so 262K Q8_0 KV is ~2.7 GB.
         chosen_quant = "Q4_K_M" if req_quant == "Q4_K_M" else "Q8_0"
         return _build_profile(
             tier_id=tier_id,
@@ -439,12 +440,12 @@ def detect_qwen4_gpu_profile(
             supported=True,
             reason=(
                 f"{gpu_name} (sm_{cc_major}{cc_minor}, {eff_vram:.1f} GiB VRAM): "
-                f"llama-server {chosen_quant} (full GPU MoE offload, PLE in host RAM, 131K ctx, MTP). "
+                f"llama-server {chosen_quant} (full GPU MoE offload, PLE in host RAM, 262K ctx for coding agents, MTP). "
                 "Pass --engine vllm for native BF16 + multimodal vision."
             ),
             engine="llama_cpp",
             quant=chosen_quant,
-            ctx_size=131072,
+            ctx_size=262144,
             parallel=4,
             ncmoe=0,
             moe_cache_mib=0,
@@ -489,8 +490,8 @@ def detect_qwen4_gpu_profile(
         tier_id = "l40s_48gb" if eff_vram >= 44.0 else "a100_40gb"
         chosen_quant = "Q8_0" if (req_quant == "Q8_0" and eff_vram >= 44.0) else "Q4_K_M"
         ncmoe = 6 if chosen_quant == "Q8_0" else 0
-        ctx = 98304 if eff_vram >= 44.0 and chosen_quant == "Q4_K_M" else 65536
-        parallel = 3 if eff_vram >= 44.0 and chosen_quant == "Q4_K_M" else 2
+        ctx = 131072 if chosen_quant == "Q4_K_M" else 98304
+        parallel = 2
         return _build_profile(
             tier_id=tier_id,
             gpu_name=gpu_name,
@@ -502,7 +503,7 @@ def detect_qwen4_gpu_profile(
             reason=(
                 f"{gpu_name} (sm_{cc_major}{cc_minor}, {eff_vram:.1f} GiB VRAM): "
                 f"llama-server {chosen_quant} (~22 GiB backbone on GPU, PLE in host RAM, "
-                f"ncmoe={ncmoe}, ctx={ctx}, MTP)."
+                f"ncmoe={ncmoe}, ctx={ctx} for coding agents, MTP)."
             ),
             engine="llama_cpp",
             quant=chosen_quant,
@@ -522,7 +523,7 @@ def detect_qwen4_gpu_profile(
             tier_id = "rtx_32gb"
             ncmoe = 0
             moe_cache_mib = 0
-            ctx = 32768
+            ctx = 65536
             parallel = 2
             lazy_mode = "auto"
             default_mtp = True
@@ -530,18 +531,18 @@ def detect_qwen4_gpu_profile(
             tier_id = "l4_24gb"
             ncmoe = 12
             moe_cache_mib = 2048
-            ctx = 32768
-            parallel = 2
+            ctx = 65536
+            parallel = 1
             lazy_mode = "on"
             default_mtp = False
         else:
             # Colab L4 reports 22.0-22.5 GiB VRAM and ~53 GiB host RAM.
-            # Keeping 16/40 MoE layers + PLE on CPU leaves comfortable VRAM for 32K Q8_0 KV cache + 2 GB MoE cache.
+            # With 3:1 Gated DeltaNet + Q8_0 KV, 65K ctx takes only ~0.7 GiB VRAM, giving coding agents full 65K context.
             tier_id = "l4_24gb"
             ncmoe = 16
             moe_cache_mib = 2048
-            ctx = 32768
-            parallel = 2
+            ctx = 65536
+            parallel = 1
             lazy_mode = "on"
             default_mtp = False
         return _build_profile(

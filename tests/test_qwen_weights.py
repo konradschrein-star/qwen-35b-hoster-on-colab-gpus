@@ -47,7 +47,7 @@ def test_gpu_profiles_cover_every_colab_tier() -> None:
     assert g4["engine"] == "llama_cpp"
     assert g4["quant"] == "Q8_0"
     assert g4["llama_cpp"]["ncmoe"] == 0
-    assert g4["llama_cpp"]["ctx_size"] == 131072
+    assert g4["llama_cpp"]["ctx_size"] == 262144
     assert g4["vllm"]["supported"] is True
 
     g4_vllm = detect_qwen4_gpu_profile(requested_engine="vllm", gpu_name="NVIDIA RTX PRO 6000 Blackwell", vram_gb=95.5, compute_capability=(12, 0), host_ram_gb=170.0, free_disk_gb=190.0)
@@ -71,7 +71,7 @@ def test_gpu_profiles_cover_every_colab_tier() -> None:
     assert a100_40["tier_id"] == "a100_40gb"
     assert a100_40["quant"] == "Q4_K_M"
     assert a100_40["llama_cpp"]["ncmoe"] == 0
-    assert a100_40["llama_cpp"]["ctx_size"] == 65536
+    assert a100_40["llama_cpp"]["ctx_size"] == 131072
 
     l4 = detect_qwen4_gpu_profile(gpu_name="NVIDIA L4", vram_gb=22.03, compute_capability=(8, 9), host_ram_gb=53.0, free_disk_gb=100.0)
     assert l4["supported"] is True

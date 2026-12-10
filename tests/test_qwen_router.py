@@ -127,7 +127,7 @@ def test_router_hmac_auth_multi_user_keys_streaming_and_failover() -> None:
         assert sse_resp.status_code == 200
         assert "HELLO" in sse_resp.text and "[DONE]" in sse_resp.text
 
-        # 6. Anthropic /v1/messages works with x-api-key header (Claude Code compatible!)
+        # 6. Anthropic /v1/messages & /v1/messages/count_tokens work with x-api-key header (Claude Code compatible!)
         anth_resp = client.post(
             "/v1/messages",
             headers={"x-api-key": "friend-key-2", "anthropic-version": "2023-06-01"},
@@ -135,6 +135,13 @@ def test_router_hmac_auth_multi_user_keys_streaming_and_failover() -> None:
         )
         assert anth_resp.status_code == 200
         assert anth_resp.json()["content"][0]["text"] == "ANTHROPIC_OK"
+
+        ct_resp = client.post(
+            "/v1/messages/count_tokens",
+            headers={"x-api-key": "friend-key-2", "anthropic-version": "2023-06-01"},
+            json={"model": "qwen4-35b", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert ct_resp.status_code == 200
 
         # 7. Fleet summary never leaks worker_api_key
         summary = client.get("/fleet/summary", headers={"Authorization": "Bearer konrad-key-1"}).text
