@@ -252,3 +252,53 @@ def test_router_reverse_ws_tunnel_auth_and_streaming() -> None:
 
         # 3. After WebSocket closes, node is immediately non-routable!
         assert client.get("/ready").status_code == 503
+
+
+def test_router_explicit_activation_prevents_unpaid_cold_boot() -> None:
+    now_ts = 1_770_000_000.0
+    cfg = RouterConfig(
+        worker_key="worker-act-key-123456",
+        client_api_keys=("enterprise-key-1",),
+        require_explicit_activation=True,
+        activation_lease_seconds=300.0,
+    )
+    app = create_router_app(cfg, time_fn=lambda: now_ts)
+
+    with TestClient(app) as client:
+        hdrs = {"Authorization": "Bearer enterprise-key-1"}
+
+        # 1. Cold state before activation
+        s0 = client.get("/fleet/summary", headers=hdrs).json()
+        assert s0["state"] == "cold"
+        assert s0["warming"] is False
+        assert s0["recent_requests_5m"] == 0
+
+        # 2. Cold chat call MUST NOT trigger warming or increment recent_requests_5m
+        r_cold = client.post(
+            "/v1/chat/completions",
+            headers=hdrs,
+            json={"model": "qwen4-35b-obliterated", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_cold.status_code == 503
+        s1 = client.get("/fleet/summary", headers=hdrs).json()
+        assert s1["state"] == "cold"
+        assert s1["warming"] is False
+        assert s1["recent_requests_5m"] == 0
+
+        # 3. Explicit POST /fleet/activate flips state -> warming and arms supervisor demand
+        r_act = client.post("/fleet/activate", headers=hdrs)
+        assert r_act.status_code == 200
+        act_body = r_act.json()
+        assert act_body["state"] == "warming"
+        assert act_body["warming"] is True
+        assert act_body["already_warming"] is False
+        assert act_body["activation_lease_remaining_seconds"] == 300
+
+        s2 = client.get("/fleet/summary", headers=hdrs).json()
+        assert s2["state"] == "warming"
+        assert s2["recent_requests_5m"] >= 1
+
+        # 4. Second activate while warming is idempotent (already_warming=True)
+        r_act2 = client.post("/fleet/activate", headers=hdrs)
+        assert r_act2.status_code == 200
+        assert r_act2.json()["already_warming"] is True

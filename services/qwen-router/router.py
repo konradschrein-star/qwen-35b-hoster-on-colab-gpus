@@ -174,6 +174,8 @@ class RouterConfig:
     connect_timeout_seconds: float = 15.0
     allow_private_worker_urls: bool = True
     hmac_skew_seconds: int = 300
+    require_explicit_activation: bool = False
+    activation_lease_seconds: float = 300.0
 
     @classmethod
     def from_env(cls) -> "RouterConfig":
@@ -181,12 +183,16 @@ class RouterConfig:
         client_keys = _parse_csv_keys(os.environ.get("QWEN_CLIENT_API_KEY") or os.environ.get("QWEN_API_KEY"))
         dev_no_auth = os.environ.get("QWEN_ROUTER_DEV_NO_AUTH", "0").strip().lower() in ("1", "true", "yes")
         allow_priv = os.environ.get("ALLOW_PRIVATE_WORKER_URLS", "1").strip().lower() in ("1", "true", "yes")
+        require_act = os.environ.get("QWEN_REQUIRE_EXPLICIT_ACTIVATION", "0").strip().lower() in ("1", "true", "yes")
+        act_lease = max(60.0, float(os.environ.get("QWEN_ACTIVATION_LEASE_SECONDS", "300")))
         return cls(
             worker_key=worker_key,
             client_api_keys=client_keys,
             dev_no_auth=dev_no_auth,
             heartbeat_ttl_seconds=float(os.environ.get("QWEN_HEARTBEAT_TTL_SECONDS", "75")),
             allow_private_worker_urls=allow_priv,
+            require_explicit_activation=require_act,
+            activation_lease_seconds=act_lease,
         )
 
 
@@ -309,6 +315,7 @@ class FleetRegistry:
         self._lock = threading.Lock()
         self._nodes: Dict[str, ColabWorkerNode] = {}
         self._recent_requests: Deque[float] = collections.deque()
+        self._activation_until: float = 0.0
         self._seen_nonces: Dict[str, float] = {}
 
     def verify_and_record_nonce(self, nonce: str, now: float) -> bool:
@@ -429,6 +436,21 @@ class FleetRegistry:
             while self._recent_requests and self._recent_requests[0] < cutoff:
                 self._recent_requests.popleft()
 
+    def record_activation_request(self, duration_seconds: Optional[float] = None) -> None:
+        now = float(self.time_fn())
+        lease = max(60.0, float(duration_seconds if duration_seconds is not None else self.cfg.activation_lease_seconds))
+        with self._lock:
+            self._activation_until = max(self._activation_until, now + lease)
+            self._recent_requests.append(now)
+            cutoff = now - 300.0
+            while self._recent_requests and self._recent_requests[0] < cutoff:
+                self._recent_requests.popleft()
+
+    def has_active_activation_lease(self) -> bool:
+        now = float(self.time_fn())
+        with self._lock:
+            return self._activation_until > now
+
     def select_candidates(self, exclude: Optional[Set[str]] = None) -> List[ColabWorkerNode]:
         now = float(self.time_fn())
         excluded = exclude or set()
@@ -515,7 +537,8 @@ class FleetRegistry:
             cutoff = now - 300.0
             while self._recent_requests and self._recent_requests[0] < cutoff:
                 self._recent_requests.popleft()
-            recent_5m = len(self._recent_requests)
+            raw_recent_5m = len(self._recent_requests)
+            activation_remaining = max(0, int(round(self._activation_until - now)))
             nodes_out = [
                 n.to_public_dict(
                     now,
@@ -530,17 +553,29 @@ class FleetRegistry:
         total_capacity = sum(int(n["max_concurrency"]) for n in healthy_nodes)
         total_vram = round(sum(float(n["vram_total_gb"] or 0.0) for n in healthy_nodes), 2)
         gpu_tiers = sorted({str(n["tier_id"]) for n in healthy_nodes if n.get("tier_id")})
+        warming = len(healthy_nodes) == 0 and (
+            activation_remaining > 0 or (not self.cfg.require_explicit_activation and raw_recent_5m > 0)
+        )
+        effective_recent_5m = (
+            raw_recent_5m
+            if (len(healthy_nodes) > 0 or not self.cfg.require_explicit_activation)
+            else (max(1, raw_recent_5m) if activation_remaining > 0 else 0)
+        )
+        state = "ready" if len(healthy_nodes) > 0 else ("warming" if warming else "cold")
         return {
             "ok": True,
             "timestamp": int(now),
+            "state": state,
             "healthy_nodes": len(healthy_nodes),
             "total_nodes": len(nodes_out),
             "active_requests": active_reqs,
-            "recent_requests_5m": recent_5m,
+            "recent_requests_5m": effective_recent_5m,
             "total_capacity": total_capacity,
             "total_vram_gb": total_vram,
             "gpu_tiers": gpu_tiers,
-            "warming": len(healthy_nodes) == 0 and recent_5m > 0,
+            "warming": warming,
+            "activation_lease_remaining_seconds": activation_remaining,
+            "require_explicit_activation": self.cfg.require_explicit_activation,
             "nodes": nodes_out,
         }
 
@@ -673,6 +708,32 @@ def create_router_app(
         _require_client_auth(request)
         return reg.snapshot_status()
 
+    @app.post("/fleet/activate")
+    async def fleet_activate(request: Request) -> Dict[str, Any]:
+        _require_client_auth(request)
+        duration_s: Optional[float] = None
+        try:
+            raw = await request.body()
+            if raw:
+                payload = json.loads(raw.decode("utf-8"))
+                if isinstance(payload, dict) and payload.get("lease_seconds") is not None:
+                    duration_s = float(payload["lease_seconds"])
+        except Exception:
+            pass
+        before = reg.snapshot_status()
+        if before["healthy_nodes"] == 0:
+            reg.record_activation_request(duration_seconds=duration_s)
+        after = reg.snapshot_status()
+        return {
+            "ok": True,
+            "state": after["state"],
+            "healthy_nodes": after["healthy_nodes"],
+            "warming": after["warming"],
+            "already_active": before["healthy_nodes"] > 0,
+            "already_warming": before["healthy_nodes"] == 0 and bool(before["warming"]),
+            "activation_lease_remaining_seconds": after["activation_lease_remaining_seconds"],
+        }
+
     # --- Internal Worker Control Plane ---
 
     @app.post("/v1/internal/qwen/worker/register")
@@ -758,7 +819,14 @@ def create_router_app(
 
     async def _proxy_inference(request: Request, upstream_path: str) -> Response:
         _require_client_auth(request)
-        reg.record_client_request_arrival()
+        initial_candidates = reg.select_candidates()
+        if not initial_candidates and config.require_explicit_activation and not reg.has_active_activation_lease():
+            raise HTTPException(
+                status_code=503,
+                detail="GPU pool is cold. Explicit activation via POST /fleet/activate is required.",
+            )
+        if initial_candidates or not config.require_explicit_activation:
+            reg.record_client_request_arrival()
         body_bytes = await request.body()
 
         client: httpx.AsyncClient = app.state.http_client

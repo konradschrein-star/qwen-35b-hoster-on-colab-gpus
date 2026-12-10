@@ -983,12 +983,6 @@ class QwenFleetSupervisor:
     def _reserve_session_ids(self, count: int) -> List[str]:
         existing = set(self.runtimes.keys())
         reserved: List[str] = []
-        idx = 1
-        while len(reserved) < count and idx <= self.cfg.max_fleet_size * 8 + count + 20:
-            cand = f"{self.cfg.session_prefix}-{idx:02d}"
-            idx += 1
-            if cand not in existing and cand not in reserved:
-                reserved.append(cand)
         while len(reserved) < count:
             cand = f"{self.cfg.session_prefix}-{uuid.uuid4().hex[:6]}"
             if cand not in existing and cand not in reserved:
