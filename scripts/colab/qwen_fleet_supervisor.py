@@ -492,6 +492,9 @@ class SubprocessColabExecutor:
         except Exception as exc:
             raise RuntimeError(redact_credentials(f"colab ls failed for {account.account_id}: {exc}")) from exc
         if res.returncode != 0:
+            combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+            if "no active session" in combined.lower() or "no sessions" in combined.lower():
+                return []
             detail = redact_credentials((res.stderr or res.stdout or f"exit {res.returncode}").strip()[:240])
             raise RuntimeError(f"colab ls returned {res.returncode} for {account.account_id}: {detail}")
         return [
