@@ -36,8 +36,11 @@ Runs inside the Google Colab VM alongside local `llama-server` or `vllm serve`
 from __future__ import annotations
 
 import argparse
+import asyncio
+import base64
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import os
@@ -400,6 +403,241 @@ class CloudflaredTunnel:
         self.proc = None
 
 
+class ReverseWsTunnel:
+    """Outbound authenticated WebSocket reverse tunnel directly to `router.py` (immune to trycloudflare 429s)."""
+
+    def __init__(
+        self,
+        router_url: str,
+        worker_key: str,
+        node_id: str,
+        target_url: str,
+        *,
+        startup_timeout_seconds: float = 30.0,
+        time_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self.router_url = router_url.rstrip("/")
+        self.worker_key = worker_key
+        self.node_id = node_id
+        self.target_url = target_url.rstrip("/")
+        self.startup_timeout_seconds = startup_timeout_seconds
+        self.time_fn = time_fn
+        self.public_url: Optional[str] = None
+        self._connected_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._last_error: Optional[str] = None
+        self._thread: Optional[threading.Thread] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _ws_url_and_path(self) -> Tuple[str, str]:
+        parsed = urllib.parse.urlsplit(self.router_url)
+        ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+        base_path = parsed.path.rstrip("/")
+        ws_path = f"{base_path}/v1/internal/qwen/worker/tunnel"
+        query = urllib.parse.urlencode({"node_id": self.node_id})
+        ws_url = urllib.parse.urlunsplit((ws_scheme, parsed.netloc, ws_path, query, ""))
+        return ws_url, ws_path
+
+    def _auth_headers(self, ws_path: str) -> Dict[str, str]:
+        ts = int(self.time_fn())
+        nonce = uuid.uuid4().hex
+        headers: Dict[str, str] = {
+            "User-Agent": "qwen4-colab-bridge/1.0",
+            "X-Worker-Timestamp": str(ts),
+            "X-Worker-Nonce": nonce,
+        }
+        if self.worker_key:
+            headers["Authorization"] = f"Bearer {self.worker_key}"
+            headers["X-Worker-Key"] = self.worker_key
+            headers["X-Worker-Signature"] = sign_worker_hmac(self.worker_key, ts, "GET", ws_path, nonce, b"")
+        return headers
+
+    def start(self) -> Optional[str]:
+        self._stop_event.clear()
+        self._connected_event.clear()
+        self._last_error = None
+        self._thread = threading.Thread(target=self._run_thread, name="qwen-reverse-ws", daemon=True)
+        self._thread.start()
+        self._connected_event.wait(timeout=self.startup_timeout_seconds)
+        if not self.public_url:
+            err = self._last_error or f"reverse-ws did not connect within {self.startup_timeout_seconds:.0f}s"
+            self.stop()
+            raise RuntimeError(f"ReverseWsTunnel failed: {err}")
+        return self.public_url
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(lambda: None)
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+        self._thread = None
+
+    def _run_thread(self) -> None:
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._async_loop())
+        except Exception as exc:
+            self._last_error = str(exc)
+            logger.warning("ReverseWsTunnel loop exited: %s", exc)
+        finally:
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except Exception:
+                pass
+            loop.close()
+            self._loop = None
+
+    async def _async_loop(self) -> None:
+        import httpx
+        import websockets
+
+        ws_url, ws_path = self._ws_url_and_path()
+        connect_params = inspect.signature(websockets.connect).parameters
+        hdr_kwarg = "additional_headers" if "additional_headers" in connect_params else "extra_headers"
+
+        backoff = 1.0
+        async with httpx.AsyncClient(
+            trust_env=False,
+            timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=30.0),
+        ) as local_http:
+            while not self._stop_event.is_set():
+                headers = self._auth_headers(ws_path)
+                connect_kwargs: Dict[str, Any] = {
+                    hdr_kwarg: headers,
+                    "ping_interval": 20,
+                    "ping_timeout": 20,
+                    "max_size": 32 * 1024 * 1024,
+                }
+                try:
+                    logger.info("Connecting Reverse WebSocket Tunnel -> %s", ws_url)
+                    async with websockets.connect(ws_url, **connect_kwargs) as ws:
+                        backoff = 1.0
+                        self.public_url = f"reverse-ws://{self.node_id}"
+                        self._connected_event.set()
+                        logger.info("Reverse WebSocket Tunnel ONLINE (%s)", self.public_url)
+                        await self._pump_ws(ws, local_http)
+                except Exception as exc:
+                    self._last_error = str(exc)
+                    if not self._stop_event.is_set():
+                        logger.warning("Reverse WebSocket Tunnel disconnected (%s); reconnecting in %.1fs...", exc, backoff)
+                        for _ in range(int(backoff * 5)):
+                            if self._stop_event.is_set():
+                                break
+                            await asyncio.sleep(0.2)
+                        backoff = min(10.0, backoff * 2.0)
+
+    async def _pump_ws(self, ws: Any, local_http: Any) -> None:
+        send_lock = asyncio.Lock()
+        active_tasks: Dict[str, asyncio.Task[Any]] = {}
+
+        async def _send_json(payload: Dict[str, Any]) -> None:
+            async with send_lock:
+                await ws.send(json.dumps(payload, separators=(",", ":")))
+
+        async def _handle_http_req(msg: Dict[str, Any]) -> None:
+            req_id = str(msg.get("req_id") or "")
+            method = str(msg.get("method") or "POST").upper()
+            path = str(msg.get("path") or "/")
+            headers = {str(k): str(v) for k, v in (msg.get("headers") or {}).items()}
+            body_b64 = str(msg.get("body_b64") or "")
+            body = base64.b64decode(body_b64) if body_b64 else b""
+            url = f"{self.target_url}{path}"
+            try:
+                async with local_http.stream(method, url, headers=headers, content=body) as resp:
+                    resp_headers = {
+                        k.lower(): v
+                        for k, v in resp.headers.items()
+                        if k.lower() in ("content-type", "cache-control", "x-accel-buffering")
+                    }
+                    await _send_json(
+                        {
+                            "type": "http_res_start",
+                            "req_id": req_id,
+                            "status": int(resp.status_code),
+                            "headers": resp_headers,
+                        }
+                    )
+                    async for chunk in resp.aiter_bytes():
+                        if not chunk:
+                            continue
+                        await _send_json(
+                            {
+                                "type": "http_res_chunk",
+                                "req_id": req_id,
+                                "data_b64": base64.b64encode(chunk).decode("ascii"),
+                            }
+                        )
+                    await _send_json({"type": "http_res_end", "req_id": req_id})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                try:
+                    await _send_json(
+                        {
+                            "type": "http_res_err",
+                            "req_id": req_id,
+                            "status": 502,
+                            "error": str(exc)[:300],
+                        }
+                    )
+                except Exception:
+                    pass
+            finally:
+                active_tasks.pop(req_id, None)
+
+        async def _keepalive() -> None:
+            while not self._stop_event.is_set():
+                await asyncio.sleep(20.0)
+                if self._stop_event.is_set():
+                    break
+                await _send_json({"type": "ping", "ts": int(self.time_fn())})
+
+        ka_task = asyncio.create_task(_keepalive())
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="replace")
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                mtype = str(msg.get("type") or "")
+                if mtype == "http_req":
+                    req_id = str(msg.get("req_id") or "")
+                    if req_id:
+                        active_tasks[req_id] = asyncio.create_task(_handle_http_req(msg))
+                elif mtype == "http_cancel":
+                    req_id = str(msg.get("req_id") or "")
+                    task = active_tasks.pop(req_id, None)
+                    if task is not None:
+                        task.cancel()
+                elif mtype == "ping":
+                    await _send_json({"type": "pong", "ts": msg.get("ts")})
+        finally:
+            ka_task.cancel()
+            for task in list(active_tasks.values()):
+                task.cancel()
+            if active_tasks:
+                await asyncio.gather(*active_tasks.values(), return_exceptions=True)
+
+
 # ---------------------------------------------------------------------------
 # Bridge Configuration & Runtime Orchestrator
 # ---------------------------------------------------------------------------
@@ -420,6 +658,7 @@ class QwenBridgeConfig:
     node_id: str = ""
     label: str = ""
     enable_cloudflared: bool = True
+    tunnel_mode: str = "auto"
     cloudflared_bin: Optional[str] = None
     cloudflared_token: Optional[str] = None
     public_url: Optional[str] = None
@@ -472,7 +711,7 @@ class QwenColabBridge:
         self.time_fn = time_fn
         self.sleep = sleep_fn
         self.stop_event = threading.Event()
-        self.tunnel: Optional[CloudflaredTunnel] = None
+        self.tunnel: Optional[Any] = None
 
         now = self.monotonic()
         self.session_started_ts: float = now
@@ -585,14 +824,20 @@ class QwenColabBridge:
             else None
         )
         gpu = probe.get("gpu") or {}
+        pub = self.active_public_url
+        openai_base = (
+            f"{self.cfg.router_url}/v1"
+            if pub and pub.startswith("reverse-ws://") and self.cfg.router_url
+            else (f"{pub}/v1" if pub else None)
+        )
         payload: Dict[str, Any] = {
             "node_id": self.cfg.node_id,
             "label": self.cfg.label,
             "state": state,
             "ready": bool(probe.get("ready")),
             "updated_at": int(self.time_fn()),
-            "public_url": self.active_public_url,
-            "openai_base_url": f"{self.active_public_url}/v1" if self.active_public_url else None,
+            "public_url": pub,
+            "openai_base_url": openai_base,
             "router_url": self.cfg.router_url,
             "engine": self.cfg.engine_type,
             "quant": self.cfg.quant,
@@ -684,11 +929,30 @@ class QwenColabBridge:
         return last_probe
 
     def start_tunnel_if_enabled(self) -> Optional[str]:
-        """Start Cloudflare Quick or Named tunnel if enabled."""
+        """Start Reverse WebSocket Tunnel (router mode) or Cloudflare Tunnel (standalone / named mode)."""
         if not self.cfg.enable_cloudflared:
             return self.active_public_url
+        mode = (self.cfg.tunnel_mode or "auto").strip().lower().replace("-", "_")
         if self.tunnel_factory is not None:
             self.tunnel = self.tunnel_factory()
+            url = self.tunnel.start()
+        elif mode == "reverse_ws" or (
+            mode == "auto"
+            and self.cfg.router_url
+            and not self.cfg.cloudflared_token
+            and not self.cfg.public_url
+        ):
+            if not self.cfg.router_url:
+                raise RuntimeError("tunnel_mode=reverse_ws requires --router-url")
+            self.tunnel = ReverseWsTunnel(
+                self.cfg.router_url,
+                self.cfg.router_worker_key,
+                self.cfg.node_id,
+                self.cfg.engine_url,
+                startup_timeout_seconds=self.cfg.cloudflared_timeout_seconds,
+                time_fn=self.time_fn,
+            )
+            url = self.tunnel.start()
         else:
             self.tunnel = CloudflaredTunnel(
                 self.cfg.engine_url,
@@ -697,16 +961,36 @@ class QwenColabBridge:
                 public_url=self.cfg.public_url,
                 startup_timeout_seconds=self.cfg.cloudflared_timeout_seconds,
             )
-        url = self.tunnel.start()
+            try:
+                url = self.tunnel.start()
+            except Exception as exc:
+                if self.cfg.router_url and not self.cfg.cloudflared_token:
+                    logger.warning("Cloudflare Quick Tunnel failed (%s); falling back to ReverseWsTunnel...", exc)
+                    self.tunnel = ReverseWsTunnel(
+                        self.cfg.router_url,
+                        self.cfg.router_worker_key,
+                        self.cfg.node_id,
+                        self.cfg.engine_url,
+                        startup_timeout_seconds=self.cfg.cloudflared_timeout_seconds,
+                        time_fn=self.time_fn,
+                    )
+                    url = self.tunnel.start()
+                else:
+                    raise
         if url:
             masked_key = (
                 f"{self.cfg.engine_api_key[:6]}...{self.cfg.engine_api_key[-4:]}"
                 if len(self.cfg.engine_api_key) >= 12
                 else ("(set)" if self.cfg.engine_api_key else "(none)")
             )
+            endpoint_display = (
+                f"{self.cfg.router_url}/v1 (via {url})"
+                if url.startswith("reverse-ws://") and self.cfg.router_url
+                else f"{url}/v1"
+            )
             banner = (
                 "\n======================================================================\n"
-                f"  QWEN4-35B-OBLITERATED LIVE OPENAI ENDPOINT: {url}/v1\n"
+                f"  QWEN4-35B-OBLITERATED LIVE OPENAI ENDPOINT: {endpoint_display}\n"
                 f"  MODEL ALIAS:  {self.cfg.model_id}\n"
                 f"  ENGINE/QUANT: {self.cfg.engine_type} / {self.cfg.quant} (tier={self.cfg.tier_id})\n"
                 f"  AUTH KEY:     {masked_key}\n"
@@ -893,7 +1177,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--node-id", default=os.environ.get("QWEN_NODE_ID", ""))
     p.add_argument("--label", default=os.environ.get("QWEN_NODE_LABEL", ""))
     p.add_argument("--router-url", default=os.environ.get("QWEN_ROUTER_URL", ""))
-    p.add_argument("--no-cloudflared", action="store_true", help="Disable automatic Cloudflare tunnel.")
+    p.add_argument("--no-cloudflared", action="store_true", help="Disable automatic tunnel.")
+    p.add_argument(
+        "--tunnel-mode",
+        default=os.environ.get("QWEN_TUNNEL_MODE", "auto"),
+        choices=["auto", "reverse_ws", "reverse-ws", "cloudflared"],
+        help="Tunnel transport mode (auto uses reverse_ws when --router-url is set, cloudflared otherwise).",
+    )
     p.add_argument("--cloudflared-bin", default=None)
     p.add_argument("--cloudflared-token", default=os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", ""))
     p.add_argument("--public-url", default=os.environ.get("QWEN_PUBLIC_URL", ""))
@@ -932,6 +1222,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         node_id=args.node_id,
         label=args.label,
         enable_cloudflared=not args.no_cloudflared,
+        tunnel_mode=args.tunnel_mode,
         cloudflared_bin=args.cloudflared_bin,
         cloudflared_token=args.cloudflared_token or None,
         public_url=args.public_url or None,

@@ -146,3 +146,109 @@ def test_router_hmac_auth_multi_user_keys_streaming_and_failover() -> None:
         # 7. Fleet summary never leaks worker_api_key
         summary = client.get("/fleet/summary", headers={"Authorization": "Bearer konrad-key-1"}).text
         assert "internal-node-secret" not in summary
+
+
+def test_router_reverse_ws_tunnel_auth_and_streaming() -> None:
+    import base64
+    import threading
+    from starlette.websockets import WebSocketDisconnect
+
+    worker_key = "ws-secret-worker-key-987654"
+    now_ts = 1_770_000_000.0
+    cfg = RouterConfig(
+        worker_key=worker_key,
+        client_api_keys=("enterprise-key-1",),
+        heartbeat_ttl_seconds=60.0,
+        allow_private_worker_urls=False,  # reverse-ws:// MUST still be accepted with SSRF protection enabled
+    )
+    app = create_router_app(cfg, time_fn=lambda: now_ts)
+
+    with TestClient(app) as client:
+        # 1. Unauthenticated WebSocket must be rejected
+        try:
+            with client.websocket_connect("/v1/internal/qwen/worker/tunnel?node_id=qwen4-ws-bad"):
+                assert False, "Expected unauthenticated WebSocket disconnect"
+        except WebSocketDisconnect as exc:
+            assert exc.code == 1008
+
+        # 2. Authenticated WebSocket connects and handles streaming SSE + JSON requests
+        ws_hdrs = _hmac_headers(worker_key, "GET", "/v1/internal/qwen/worker/tunnel", None, ts=int(now_ts))
+        ws_hdrs.pop("Content-Type", None)
+
+        with client.websocket_connect(
+            "/v1/internal/qwen/worker/tunnel?node_id=qwen4-ws-01", headers=ws_hdrs
+        ) as ws:
+            reg_body = {
+                "node_id": "qwen4-ws-01",
+                "tunnel_url": "reverse-ws://qwen4-ws-01",
+                "worker_api_key": "local-engine-secret",
+                "gpu_name": "NVIDIA L4",
+                "vram_total_gb": 22.5,
+                "tier_id": "l4_24gb",
+                "max_concurrency": 2,
+            }
+            raw_reg = json.dumps(reg_body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            hdrs_reg = _hmac_headers(worker_key, "POST", "/v1/internal/qwen/worker/register", reg_body, ts=int(now_ts))
+            r = client.post("/v1/internal/qwen/worker/register", content=raw_reg, headers=hdrs_reg)
+            assert r.status_code == 200
+            assert client.get("/ready").status_code == 200
+
+            seen_paths: List[str] = []
+
+            def _worker_responder() -> None:
+                for _ in range(2):
+                    req = ws.receive_json()
+                    assert req["type"] == "http_req"
+                    req_id = req["req_id"]
+                    seen_paths.append(req["path"])
+                    if req["path"] == "/v1/chat/completions":
+                        ws.send_json(
+                            {
+                                "type": "http_res_start",
+                                "req_id": req_id,
+                                "status": 200,
+                                "headers": {"content-type": "text/event-stream; charset=utf-8"},
+                            }
+                        )
+                        c1 = b'data: {"choices":[{"delta":{"content":"WS_STREAM_OK"}}]}\n\n'
+                        c2 = b"data: [DONE]\n\n"
+                        ws.send_json({"type": "http_res_chunk", "req_id": req_id, "data_b64": base64.b64encode(c1).decode("ascii")})
+                        ws.send_json({"type": "http_res_chunk", "req_id": req_id, "data_b64": base64.b64encode(c2).decode("ascii")})
+                        ws.send_json({"type": "http_res_end", "req_id": req_id})
+                    else:
+                        ws.send_json(
+                            {
+                                "type": "http_res_start",
+                                "req_id": req_id,
+                                "status": 200,
+                                "headers": {"content-type": "application/json"},
+                            }
+                        )
+                        body = json.dumps({"id": "msg_ws", "content": [{"type": "text", "text": "WS_ANTHROPIC_OK"}]}).encode("utf-8")
+                        ws.send_json({"type": "http_res_chunk", "req_id": req_id, "data_b64": base64.b64encode(body).decode("ascii")})
+                        ws.send_json({"type": "http_res_end", "req_id": req_id})
+
+            t = threading.Thread(target=_worker_responder, daemon=True)
+            t.start()
+
+            r_sse = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer enterprise-key-1"},
+                json={"model": "qwen4-35b-obliterated", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert r_sse.status_code == 200
+            assert r_sse.headers["X-Qwen-Colab-Node"] == "qwen4-ws-01"
+            assert "WS_STREAM_OK" in r_sse.text and "[DONE]" in r_sse.text
+
+            r_msg = client.post(
+                "/v1/messages",
+                headers={"x-api-key": "enterprise-key-1", "anthropic-version": "2023-06-01"},
+                json={"model": "qwen4-35b-obliterated", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert r_msg.status_code == 200
+            assert r_msg.json()["content"][0]["text"] == "WS_ANTHROPIC_OK"
+            t.join(timeout=5.0)
+            assert seen_paths == ["/v1/chat/completions", "/v1/messages"]
+
+        # 3. After WebSocket closes, node is immediately non-routable!
+        assert client.get("/ready").status_code == 503

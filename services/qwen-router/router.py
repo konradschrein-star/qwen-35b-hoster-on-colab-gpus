@@ -18,22 +18,26 @@ Key guarantees:
 from __future__ import annotations
 
 import argparse
+import asyncio
+import base64
 import collections
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import os
 import threading
 import time
 import urllib.parse
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 logger = logging.getLogger("qwen4.router")
@@ -67,6 +71,8 @@ def _parse_csv_keys(raw: Optional[str]) -> Tuple[str, ...]:
 
 def _is_valid_worker_url(url: str, *, allow_private: bool = True) -> bool:
     parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme == "reverse-ws":
+        return bool(parsed.netloc and len(parsed.netloc) <= 80)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
     if allow_private:
@@ -81,6 +87,80 @@ def _is_valid_worker_url(url: str, *, allow_private: bool = True) -> bool:
     except ValueError:
         pass
     return True
+
+
+class ReverseTunnelSession:
+    """Single authenticated worker WebSocket multiplexing concurrent streaming HTTP requests."""
+
+    def __init__(self, node_id: str, websocket: WebSocket) -> None:
+        self.node_id = node_id
+        self.websocket = websocket
+        self._send_lock = asyncio.Lock()
+        self._pending: Dict[str, asyncio.Queue[Dict[str, Any]]] = {}
+        self.closed = False
+
+    async def send_json(self, payload: Dict[str, Any]) -> None:
+        async with self._send_lock:
+            await self.websocket.send_text(json.dumps(payload, separators=(",", ":")))
+
+    def open_request(self, req_id: str) -> asyncio.Queue[Dict[str, Any]]:
+        q: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=512)
+        self._pending[req_id] = q
+        return q
+
+    def close_request(self, req_id: str) -> None:
+        self._pending.pop(req_id, None)
+
+    async def dispatch_incoming(self, msg: Dict[str, Any]) -> None:
+        mtype = str(msg.get("type") or "")
+        if mtype == "ping":
+            await self.send_json({"type": "pong", "ts": msg.get("ts")})
+            return
+        if mtype == "pong":
+            return
+        req_id = str(msg.get("req_id") or "")
+        if not req_id:
+            return
+        q = self._pending.get(req_id)
+        if q is not None:
+            await q.put(msg)
+
+    def fail_all(self, reason: str) -> None:
+        self.closed = True
+        for q in list(self._pending.values()):
+            try:
+                q.put_nowait({"type": "http_res_err", "status": 502, "error": reason})
+            except asyncio.QueueFull:
+                pass
+        self._pending.clear()
+
+
+class ReverseTunnelHub:
+    """Registry of active outbound-from-Colab reverse WebSocket tunnels."""
+
+    def __init__(self) -> None:
+        self._sessions: Dict[str, ReverseTunnelSession] = {}
+
+    def register(self, session: ReverseTunnelSession) -> None:
+        old = self._sessions.get(session.node_id)
+        if old is not None and old is not session:
+            old.fail_all("superseded by reconnect")
+        self._sessions[session.node_id] = session
+
+    def unregister(self, session: ReverseTunnelSession) -> None:
+        cur = self._sessions.get(session.node_id)
+        if cur is session:
+            del self._sessions[session.node_id]
+        session.fail_all("worker tunnel disconnected")
+
+    def get(self, node_id: str) -> Optional[ReverseTunnelSession]:
+        sess = self._sessions.get(node_id)
+        if sess is None or sess.closed:
+            return None
+        return sess
+
+    def has_live(self, node_id: str) -> bool:
+        return self.get(node_id) is not None
 
 
 @dataclass
@@ -145,23 +225,47 @@ class ColabWorkerNode:
     def effective_in_flight(self) -> int:
         return max(self.router_in_flight, self.reported_in_flight)
 
-    def is_routable(self, now: float, *, heartbeat_ttl: float, max_failures: int) -> bool:
+    def is_routable(
+        self,
+        now: float,
+        *,
+        heartbeat_ttl: float,
+        max_failures: int,
+        tunnel_hub: Optional[ReverseTunnelHub] = None,
+    ) -> bool:
         if self.reclaimed or not self.healthy:
             return False
         if self.consecutive_failures >= max_failures:
             return False
         if (now - self.last_heartbeat_at) > heartbeat_ttl:
             return False
-        return bool(self.tunnel_url)
+        if not self.tunnel_url:
+            return False
+        if self.tunnel_url.startswith("reverse-ws://"):
+            return tunnel_hub is not None and tunnel_hub.has_live(self.node_id)
+        return True
 
-    def to_public_dict(self, now: float, *, heartbeat_ttl: float, max_failures: int) -> Dict[str, Any]:
+    def to_public_dict(
+        self,
+        now: float,
+        *,
+        heartbeat_ttl: float,
+        max_failures: int,
+        tunnel_hub: Optional[ReverseTunnelHub] = None,
+    ) -> Dict[str, Any]:
         """Sanitized node snapshot — NEVER includes `worker_api_key`."""
         age_ms = round(max(0.0, (now - self.last_heartbeat_at) * 1000.0), 1)
-        routable = self.is_routable(now, heartbeat_ttl=heartbeat_ttl, max_failures=max_failures)
+        routable = self.is_routable(
+            now,
+            heartbeat_ttl=heartbeat_ttl,
+            max_failures=max_failures,
+            tunnel_hub=tunnel_hub,
+        )
+        mode = "reverse_ws" if self.tunnel_url.startswith("reverse-ws://") else "tunnel"
         return {
             "id": self.node_id,
             "label": self.label,
-            "mode": "tunnel",
+            "mode": mode,
             "healthy": routable,
             "is_active": not self.reclaimed,
             "in_flight_requests": self.effective_in_flight,
@@ -192,9 +296,16 @@ class ColabWorkerNode:
 class FleetRegistry:
     """Thread-safe registry of live Colab GPU workers, active load, and replay nonce protection."""
 
-    def __init__(self, cfg: RouterConfig, *, time_fn: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        cfg: RouterConfig,
+        *,
+        time_fn: Callable[[], float] = time.time,
+        tunnel_hub: Optional[ReverseTunnelHub] = None,
+    ) -> None:
         self.cfg = cfg
         self.time_fn = time_fn
+        self.tunnel_hub = tunnel_hub
         self._lock = threading.Lock()
         self._nodes: Dict[str, ColabWorkerNode] = {}
         self._recent_requests: Deque[float] = collections.deque()
@@ -330,6 +441,7 @@ class FleetRegistry:
                     now,
                     heartbeat_ttl=self.cfg.heartbeat_ttl_seconds,
                     max_failures=self.cfg.max_consecutive_failures,
+                    tunnel_hub=self.tunnel_hub,
                 )
             ]
             # Prefer least loaded relative to concurrency, then highest VRAM GPU (G4/H100/A100 before L4)
@@ -371,6 +483,7 @@ class FleetRegistry:
                     now,
                     heartbeat_ttl=self.cfg.heartbeat_ttl_seconds,
                     max_failures=self.cfg.max_consecutive_failures,
+                    tunnel_hub=self.tunnel_hub,
                 ):
                     continue
                 for m in n.models or [n.model_id]:
@@ -408,6 +521,7 @@ class FleetRegistry:
                     now,
                     heartbeat_ttl=self.cfg.heartbeat_ttl_seconds,
                     max_failures=self.cfg.max_consecutive_failures,
+                    tunnel_hub=self.tunnel_hub,
                 )
                 for n in sorted(self._nodes.values(), key=lambda x: x.node_id)
             ]
@@ -444,7 +558,10 @@ def create_router_app(
     time_fn: Callable[[], float] = time.time,
 ) -> FastAPI:
     config = cfg or RouterConfig.from_env()
-    reg = registry or FleetRegistry(config, time_fn=time_fn)
+    tunnel_hub = ReverseTunnelHub()
+    reg = registry or FleetRegistry(config, time_fn=time_fn, tunnel_hub=tunnel_hub)
+    if reg.tunnel_hub is None:
+        reg.tunnel_hub = tunnel_hub
     owns_client = http_client is None
 
     @asynccontextmanager
@@ -474,6 +591,7 @@ def create_router_app(
     )
     app.state.registry = reg
     app.state.config = config
+    app.state.tunnel_hub = tunnel_hub
 
     def _require_client_auth(request: Request) -> None:
         if config.dev_no_auth and not config.client_api_keys:
@@ -492,16 +610,15 @@ def create_router_app(
         if not presented or not any(hmac.compare_digest(presented, k) for k in config.client_api_keys):
             raise HTTPException(status_code=401, detail="Invalid or missing API key.")
 
-    async def _require_worker_auth(request: Request) -> bytes:
-        raw_body = await request.body()
+    def _verify_worker_headers(headers: Any, method: str, path: str, raw_body: bytes) -> None:
         if config.dev_no_auth and not config.worker_key:
-            return raw_body
+            return
         if not config.worker_key:
             raise HTTPException(status_code=503, detail="Router misconfigured: set QWEN_WORKER_KEY.")
 
-        sig = (request.headers.get("x-worker-signature") or "").strip()
-        ts_raw = (request.headers.get("x-worker-timestamp") or "").strip()
-        nonce = (request.headers.get("x-worker-nonce") or "").strip()
+        sig = (headers.get("x-worker-signature") or "").strip()
+        ts_raw = (headers.get("x-worker-timestamp") or "").strip()
+        nonce = (headers.get("x-worker-nonce") or "").strip()
         if sig and ts_raw and nonce:
             try:
                 ts = int(ts_raw)
@@ -510,20 +627,24 @@ def create_router_app(
             now = float(time_fn())
             if abs(now - ts) > config.hmac_skew_seconds:
                 raise HTTPException(status_code=401, detail="Stale worker request timestamp")
-            expected = compute_worker_hmac(config.worker_key, ts, request.method, request.url.path, nonce, raw_body)
+            expected = compute_worker_hmac(config.worker_key, ts, method, path, nonce, raw_body)
             if not hmac.compare_digest(sig, expected):
                 raise HTTPException(status_code=401, detail="Invalid worker HMAC signature")
             if not reg.verify_and_record_nonce(nonce, now):
                 raise HTTPException(status_code=409, detail="Replayed worker request nonce")
-            return raw_body
+            return
 
-        presented = (request.headers.get("x-worker-key") or "").strip()
+        presented = (headers.get("x-worker-key") or "").strip()
         if not presented:
-            auth_hdr = request.headers.get("authorization") or ""
+            auth_hdr = headers.get("authorization") or ""
             if auth_hdr.lower().startswith("bearer "):
                 presented = auth_hdr[7:].strip()
         if not presented or not hmac.compare_digest(presented, config.worker_key):
             raise HTTPException(status_code=401, detail="Invalid or missing worker credentials.")
+
+    async def _require_worker_auth(request: Request) -> bytes:
+        raw_body = await request.body()
+        _verify_worker_headers(request.headers, request.method, request.url.path, raw_body)
         return raw_body
 
     # --- Liveness & Public Fleet Summary ---
@@ -596,6 +717,38 @@ def create_router_app(
         await _require_worker_auth(request)
         return reg.snapshot_status()
 
+    @app.websocket("/v1/internal/qwen/worker/tunnel")
+    async def worker_reverse_tunnel(websocket: WebSocket) -> None:
+        node_id = str(websocket.query_params.get("node_id") or "").strip()
+        if not node_id or len(node_id) > 80:
+            await websocket.close(code=1008, reason="Missing or invalid node_id")
+            return
+        try:
+            _verify_worker_headers(websocket.headers, "GET", websocket.url.path, b"")
+        except HTTPException as exc:
+            await websocket.close(code=1008, reason=str(exc.detail)[:120])
+            return
+
+        await websocket.accept()
+        session = ReverseTunnelSession(node_id, websocket)
+        tunnel_hub.register(session)
+        logger.info("Reverse WebSocket tunnel connected for node '%s'", node_id)
+        try:
+            while True:
+                raw_text = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict):
+                    await session.dispatch_incoming(msg)
+        except WebSocketDisconnect:
+            logger.info("Reverse WebSocket tunnel disconnected for node '%s'", node_id)
+        except Exception as exc:
+            logger.warning("Reverse WebSocket tunnel error for node '%s': %s", node_id, exc)
+        finally:
+            tunnel_hub.unregister(session)
+
     # --- OpenAI & Anthropic Client API Plane ---
 
     @app.get("/v1/models")
@@ -632,6 +785,107 @@ def create_router_app(
             if node.worker_api_key:
                 fwd_headers["Authorization"] = f"Bearer {node.worker_api_key}"
                 fwd_headers["x-api-key"] = node.worker_api_key
+
+            if node.tunnel_url.startswith("reverse-ws://"):
+                session = tunnel_hub.get(node.node_id)
+                if session is None:
+                    reg.release_node(node.node_id, failed=True)
+                    last_error = f"Colab node {node.node_id} reverse tunnel disconnected"
+                    logger.warning("%s; attempting failover...", last_error)
+                    continue
+
+                req_id = uuid.uuid4().hex
+                q = session.open_request(req_id)
+                try:
+                    await session.send_json(
+                        {
+                            "type": "http_req",
+                            "req_id": req_id,
+                            "method": "POST",
+                            "path": upstream_path,
+                            "headers": fwd_headers,
+                            "body_b64": base64.b64encode(body_bytes).decode("ascii"),
+                        }
+                    )
+                    first_msg = await asyncio.wait_for(q.get(), timeout=config.request_timeout_seconds)
+                except Exception as exc:
+                    session.close_request(req_id)
+                    reg.release_node(node.node_id, failed=True)
+                    last_error = f"Colab node {node.node_id} reverse tunnel error: {exc}"
+                    logger.warning("%s; attempting failover...", last_error)
+                    continue
+
+                if first_msg.get("type") != "http_res_start":
+                    session.close_request(req_id)
+                    reg.release_node(node.node_id, failed=True)
+                    last_error = f"Colab node {node.node_id} tunnel error: {first_msg.get('error') or first_msg.get('type')}"
+                    logger.warning("%s; attempting failover...", last_error)
+                    continue
+
+                status_code = int(first_msg.get("status") or 200)
+                up_hdrs = {str(k).lower(): str(v) for k, v in (first_msg.get("headers") or {}).items()}
+                if status_code in (502, 503, 504):
+                    session.close_request(req_id)
+                    reg.release_node(node.node_id, failed=True)
+                    last_error = f"Colab node {node.node_id} returned HTTP {status_code}"
+                    logger.warning("%s; attempting failover...", last_error)
+                    continue
+
+                content_type = up_hdrs.get("content-type", "application/json")
+                resp_headers = {
+                    "X-Qwen-Colab-Node": node.node_id,
+                    "X-Qwen-Colab-Tier": node.tier_id,
+                }
+                if "text/event-stream" in content_type.lower():
+                    resp_headers["Cache-Control"] = "no-cache"
+                    resp_headers["X-Accel-Buffering"] = "no"
+
+                async def _stream_ws_body(
+                    _session: ReverseTunnelSession = session,
+                    _req_id: str = req_id,
+                    _q: asyncio.Queue[Dict[str, Any]] = q,
+                    _node_id: str = node.node_id,
+                ) -> AsyncIterator[bytes]:
+                    stream_failed = False
+                    finished = False
+                    try:
+                        while True:
+                            item = await asyncio.wait_for(_q.get(), timeout=config.request_timeout_seconds)
+                            itype = str(item.get("type") or "")
+                            if itype == "http_res_chunk":
+                                data_b64 = str(item.get("data_b64") or "")
+                                if data_b64:
+                                    yield base64.b64decode(data_b64)
+                            elif itype == "http_res_end":
+                                finished = True
+                                break
+                            elif itype == "http_res_err":
+                                stream_failed = True
+                                logger.warning(
+                                    "Reverse tunnel stream error from node %s: %s",
+                                    _node_id,
+                                    item.get("error"),
+                                )
+                                break
+                    except Exception as exc:
+                        stream_failed = True
+                        logger.warning("Reverse tunnel stream interrupted from node %s: %s", _node_id, exc)
+                        raise
+                    finally:
+                        _session.close_request(_req_id)
+                        if not finished and not _session.closed:
+                            try:
+                                await _session.send_json({"type": "http_cancel", "req_id": _req_id})
+                            except Exception:
+                                pass
+                        reg.release_node(_node_id, failed=stream_failed)
+
+                return StreamingResponse(
+                    _stream_ws_body(),
+                    status_code=status_code,
+                    media_type=content_type,
+                    headers=resp_headers,
+                )
 
             target_url = f"{node.tunnel_url}{upstream_path}"
             try:

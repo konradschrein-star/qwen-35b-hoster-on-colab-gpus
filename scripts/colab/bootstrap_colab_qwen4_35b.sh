@@ -159,7 +159,7 @@ export ALLOW_T4_EXPERIMENTAL QWEN_ENGINE QWEN_QUANT QWEN_MODEL_ID
 export DEBIAN_FRONTEND=noninteractive
 export PYTHONUNBUFFERED=1
 export PIP_DISABLE_PIP_VERSION_CHECK=1
-export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
+export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
 
 log() {
   printf '[qwen4-colab %s] %s\n' "$(date -u +%H:%M:%S)" "$*"
@@ -222,9 +222,9 @@ if [[ "${NEED_APT}" == "1" ]]; then
   fi
 fi
 
-if ! python3 -c "import huggingface_hub, hf_transfer" >/dev/null 2>&1; then
-  log "Installing huggingface_hub[hf_transfer] for 10 Gbps Colab downloads..."
-  python3 -m pip install -q --upgrade "huggingface_hub[hf_transfer]>=0.25.0"
+if ! python3 -c "import huggingface_hub, websockets, httpx" >/dev/null 2>&1; then
+  log "Installing huggingface_hub, websockets, and httpx..."
+  python3 -m pip install -q --upgrade "huggingface_hub>=0.25.0" "websockets>=12.0" "httpx>=0.27.0"
 fi
 
 # ------------------------------------------------------------------------------
