@@ -352,3 +352,104 @@ def test_supervisor_tier_503_backoff_skips_sold_out_tiers_and_emits_boot_stages(
     router.active_requests = 1
     sup.reconcile_once()
     assert probed_tiers == ["L4-24GB", "G4-BLACKWELL-96GB", "H100"]
+
+
+def test_supervisor_immediately_stops_warming_runtime_on_cancel(tmp_path: Path) -> None:
+    import json
+
+    now = [1_770_000_000.0]
+    live_sessions: set[str] = set()
+    stopped_sessions: List[str] = []
+    reclaimed_nodes: List[Tuple[str, str]] = []
+
+    class _CancelExecutor:
+        def list_sessions(self, account: ColabAccountProfile) -> List[str]:
+            return sorted(live_sessions)
+
+        def start_runtime(
+            self,
+            account: ColabAccountProfile,
+            session_id: str,
+            tier: GpuTierSpec,
+            *,
+            router_url: str,
+            worker_key: str,
+            idle_shutdown_seconds: int,
+            engine: str,
+            quant: str,
+            model_id: str,
+        ) -> Tuple[bool, str]:
+            live_sessions.add(session_id)
+            return True, "started"
+
+        def stop_runtime(self, account: ColabAccountProfile, session_id: str) -> bool:
+            live_sessions.discard(session_id)
+            stopped_sessions.append(session_id)
+            return True
+
+        def get_usage(self, account: ColabAccountProfile) -> Dict[str, Optional[float]]:
+            return {"balance_cu": 500.0, "usage_rate_cu_hr": 2.0}
+
+        def verify_oauth(self, account: ColabAccountProfile) -> Tuple[bool, str]:
+            return True, "ok"
+
+    class _CancelRouter:
+        def __init__(self) -> None:
+            self.active_requests = 0
+            self.recent_5m = 0
+            self.cancel_warming_requested = False
+            self.workers: List[RouterWorkerSnapshot] = []
+
+        def get_fleet_status(self) -> RouterFleetSnapshot:
+            return RouterFleetSnapshot(
+                active_requests=self.active_requests,
+                recent_requests_5m=self.recent_5m,
+                workers=list(self.workers),
+                cancel_warming_requested=self.cancel_warming_requested,
+            )
+
+        def reclaim_worker(self, node_id: str, *, reason: str) -> Dict[str, Any]:
+            reclaimed_nodes.append((node_id, reason))
+            return {"ok": True}
+
+        def verify_auth(self) -> Tuple[bool, str]:
+            return True, "ok"
+
+    telem_path = tmp_path / "telemetry.json"
+    router = _CancelRouter()
+    cfg = SupervisorConfig(
+        router_url="http://127.0.0.1:5989",
+        worker_key="worker-key-12345678",
+        accounts=[ColabAccountProfile("acct-1", tmp_path / "a1", daily_cu_cap=100.0, max_concurrent_runtimes=1)],
+        gpu_priority=("L4-24GB",),
+        min_runtimes=0,
+        max_fleet_size=1,
+        requests_per_runtime=1,
+        max_starts_per_cycle=1,
+        idle_shutdown_seconds=900.0,
+        state_file=tmp_path / "state.json",
+        telemetry_file=telem_path,
+    )
+    sup = QwenFleetSupervisor(cfg, executor=_CancelExecutor(), router=router, time_fn=lambda: now[0])
+
+    # 1. Start warming a runtime
+    router.recent_5m = 1
+    r1 = sup.reconcile_once()
+    assert len(r1.started) == 1
+    sid = r1.started[0]["session_id"]
+    assert sid in sup.runtimes
+    assert json.loads(telem_path.read_text(encoding="utf-8"))["boot_stage"] == "bootstrapping_runtime"
+
+    # 2. Caller hits Ctrl+C -> router clears recent_5m and sets cancel_warming_requested=True
+    now[0] += 15.0
+    router.recent_5m = 0
+    router.cancel_warming_requested = True
+    r2 = sup.reconcile_once()
+    assert sid in r2.stopped_idle
+    assert sid in stopped_sessions
+    assert sid not in sup.runtimes
+    assert reclaimed_nodes == [(sid, "activation_cancelled")]
+    t2 = json.loads(telem_path.read_text(encoding="utf-8"))
+    assert t2["boot_stage"] == "idle"
+    assert t2["warming"] is False
+

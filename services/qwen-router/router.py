@@ -318,6 +318,7 @@ class FleetRegistry:
         self._nodes: Dict[str, ColabWorkerNode] = {}
         self._recent_requests: Deque[float] = collections.deque()
         self._activation_until: float = 0.0
+        self._cancel_warming_until: float = 0.0
         self._seen_nonces: Dict[str, float] = {}
 
     def verify_and_record_nonce(self, nonce: str, now: float) -> bool:
@@ -446,11 +447,49 @@ class FleetRegistry:
         now = float(self.time_fn())
         lease = max(60.0, float(duration_seconds if duration_seconds is not None else self.cfg.activation_lease_seconds))
         with self._lock:
+            self._cancel_warming_until = 0.0
             self._activation_until = max(self._activation_until, now + lease)
             self._recent_requests.append(now)
             cutoff = now - 300.0
             while self._recent_requests and self._recent_requests[0] < cutoff:
                 self._recent_requests.popleft()
+
+    def cancel_activation(self, *, stop_idle_ready: bool = False) -> Dict[str, Any]:
+        now = float(self.time_fn())
+        with self._lock:
+            nodes_out = [
+                n.to_public_dict(
+                    now,
+                    heartbeat_ttl=self.cfg.heartbeat_ttl_seconds,
+                    max_failures=self.cfg.max_consecutive_failures,
+                    tunnel_hub=self.tunnel_hub,
+                )
+                for n in self._nodes.values()
+            ]
+            healthy_nodes = [n for n in nodes_out if n["healthy"]]
+            active_reqs = sum(int(n["in_flight_requests"]) for n in healthy_nodes)
+            if active_reqs > 0:
+                return {
+                    "cancelled": False,
+                    "was_warming": False,
+                    "reason": "active_requests_in_flight",
+                }
+            was_warming = len(healthy_nodes) == 0 and self._activation_until > now
+            if len(healthy_nodes) > 0 and not stop_idle_ready:
+                self._activation_until = 0.0
+                return {
+                    "cancelled": False,
+                    "was_warming": False,
+                    "reason": "already_ready",
+                }
+            self._activation_until = 0.0
+            self._recent_requests.clear()
+            self._cancel_warming_until = now + 90.0
+            return {
+                "cancelled": True,
+                "was_warming": was_warming,
+                "reason": "activation_cancelled" if was_warming else ("idle_shutdown_requested" if len(healthy_nodes) > 0 else "already_cold"),
+            }
 
     def has_active_activation_lease(self) -> bool:
         now = float(self.time_fn())
@@ -547,6 +586,7 @@ class FleetRegistry:
                 self._recent_requests.popleft()
             raw_recent_5m = len(self._recent_requests)
             activation_remaining = max(0, int(round(self._activation_until - now)))
+            cancel_warming_requested = self._cancel_warming_until > now
             nodes_out = [
                 n.to_public_dict(
                     now,
@@ -583,6 +623,7 @@ class FleetRegistry:
             "gpu_tiers": gpu_tiers,
             "warming": warming,
             "activation_lease_remaining_seconds": activation_remaining,
+            "cancel_warming_requested": cancel_warming_requested,
             "require_explicit_activation": self.cfg.require_explicit_activation,
             "nodes": nodes_out,
         }
@@ -739,6 +780,32 @@ def create_router_app(
             "warming": after["warming"],
             "already_active": before["healthy_nodes"] > 0,
             "already_warming": before["healthy_nodes"] == 0 and bool(before["warming"]),
+            "activation_lease_remaining_seconds": after["activation_lease_remaining_seconds"],
+        }
+
+    @app.post("/fleet/deactivate")
+    async def fleet_deactivate(request: Request) -> Dict[str, Any]:
+        _require_client_auth(request)
+        stop_idle_ready = False
+        try:
+            raw = await request.body()
+            if raw:
+                payload = json.loads(raw.decode("utf-8"))
+                if isinstance(payload, dict) and payload.get("stop_idle_ready") is not None:
+                    stop_idle_ready = bool(payload["stop_idle_ready"])
+        except Exception:
+            pass
+        result = reg.cancel_activation(stop_idle_ready=stop_idle_ready)
+        after = reg.snapshot_status()
+        return {
+            "ok": True,
+            "cancelled": bool(result["cancelled"]),
+            "was_warming": bool(result["was_warming"]),
+            "reason": str(result["reason"]),
+            "state": after["state"],
+            "healthy_nodes": after["healthy_nodes"],
+            "warming": after["warming"],
+            "cancel_warming_requested": after["cancel_warming_requested"],
             "activation_lease_remaining_seconds": after["activation_lease_remaining_seconds"],
         }
 

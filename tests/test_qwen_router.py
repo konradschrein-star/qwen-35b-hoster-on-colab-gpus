@@ -359,3 +359,66 @@ def test_router_prefers_dedicated_cloud_gpu_over_colab_at_equal_load() -> None:
         summary = client.get("/fleet/summary", headers={"Authorization": "Bearer client-key-1"}).json()
         providers = {n["id"]: n["provider"] for n in summary["nodes"]}
         assert providers == {"qwen4-colab-h100": "colab", "cloud-runpod-l40s": "dedicated"}
+
+
+def test_router_deactivate_cancels_warming_and_preserves_ready_node() -> None:
+    worker_key = "cancel-worker-key-123456"
+    now_ts = [1_770_000_000.0]
+    cfg = RouterConfig(
+        worker_key=worker_key,
+        client_api_keys=("enterprise-key-1",),
+        require_explicit_activation=True,
+        activation_lease_seconds=300.0,
+        allow_private_worker_urls=True,
+    )
+    app = create_router_app(cfg, time_fn=lambda: now_ts[0])
+
+    with TestClient(app) as client:
+        hdrs = {"Authorization": "Bearer enterprise-key-1"}
+
+        # 1. Activate from cold -> warming
+        r_act = client.post("/fleet/activate", headers=hdrs)
+        assert r_act.status_code == 200
+        assert r_act.json()["state"] == "warming"
+
+        # 2. Deactivate while warming -> immediately cold & sets cancel_warming_requested
+        r_deact = client.post("/fleet/deactivate", headers=hdrs)
+        assert r_deact.status_code == 200
+        body = r_deact.json()
+        assert body["cancelled"] is True
+        assert body["was_warming"] is True
+        assert body["state"] == "cold"
+        assert body["warming"] is False
+        assert body["cancel_warming_requested"] is True
+        assert body["activation_lease_remaining_seconds"] == 0
+
+        s_after = client.get("/fleet/summary", headers=hdrs).json()
+        assert s_after["state"] == "cold"
+        assert s_after["recent_requests_5m"] == 0
+        assert s_after["cancel_warming_requested"] is True
+
+        # 3. Re-activating immediately clears cancel_warming_requested
+        r_act2 = client.post("/fleet/activate", headers=hdrs)
+        assert r_act2.status_code == 200
+        s_re = client.get("/fleet/summary", headers=hdrs).json()
+        assert s_re["state"] == "warming"
+        assert s_re["cancel_warming_requested"] is False
+
+        # 4. Once a healthy node is online, default deactivate does NOT kill ready node
+        reg_body = {
+            "node_id": "qwen4-ready-1",
+            "tunnel_url": "https://ready-node.trycloudflare.com",
+            "worker_api_key": "secret-a",
+            "vram_total_gb": 24.0,
+            "max_concurrency": 1,
+        }
+        raw = json.dumps(reg_body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        whdrs = _hmac_headers(worker_key, "POST", "/v1/internal/qwen/worker/register", reg_body, ts=int(now_ts[0]))
+        assert client.post("/v1/internal/qwen/worker/register", content=raw, headers=whdrs).status_code == 200
+
+        r_deact_ready = client.post("/fleet/deactivate", headers=hdrs)
+        assert r_deact_ready.status_code == 200
+        assert r_deact_ready.json()["cancelled"] is False
+        assert r_deact_ready.json()["reason"] == "already_ready"
+        assert r_deact_ready.json()["state"] == "ready"
+

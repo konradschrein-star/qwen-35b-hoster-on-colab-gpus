@@ -301,6 +301,7 @@ class RouterFleetSnapshot:
     active_requests: int
     recent_requests_5m: int
     workers: List[RouterWorkerSnapshot] = field(default_factory=list)
+    cancel_warming_requested: bool = False
 
 
 @dataclass
@@ -680,6 +681,7 @@ class HttpRouterFleetClient:
             active_requests=int(data.get("active_requests") or 0),
             recent_requests_5m=int(data.get("recent_requests_5m") or 0),
             workers=workers,
+            cancel_warming_requested=bool(data.get("cancel_warming_requested", False)),
         )
 
     def reclaim_worker(self, node_id: str, *, reason: str) -> Dict[str, Any]:
@@ -1300,6 +1302,27 @@ class QwenFleetSupervisor:
                         self.runtimes.pop(sid, None)
                 report.reclaimed_dead.append({"node_id": node_id, "reason": reason})
 
+            # 3b. Stop warming runtimes immediately when activation was cancelled
+            if fleet.cancel_warming_requested and desired == 0:
+                for sid, rt in list(self.runtimes.items()):
+                    worker = workers_by_id.get(rt.node_id)
+                    in_flight = worker.in_flight_requests if worker is not None else 0
+                    if in_flight > 0 or (worker is not None and worker.healthy):
+                        continue
+                    acct = self._accounts_by_id.get(rt.account_id)
+                    if True if (acct is None or self.cfg.dry_run) else self.executor.stop_runtime(acct, sid):
+                        self.runtimes.pop(sid, None)
+                        report.stopped_idle.append(sid)
+                        if not self.cfg.dry_run:
+                            try:
+                                self.router.reclaim_worker(rt.node_id, reason="activation_cancelled")
+                            except Exception as exc:
+                                report.errors.append(redact_credentials(f"reclaim_worker({rt.node_id}): {exc}"))
+                if not self.runtimes:
+                    self._boot_stage = "idle"
+                    self._boot_started_at = None
+                    self._boot_tier = None
+
             # 4. Enforce daily CU caps, max TTL, and idle auto-unassign
             self._enforce_hard_safety_limits(
                 now,
@@ -1336,6 +1359,30 @@ class QwenFleetSupervisor:
                     self._write_telemetry(now, report, external_busy_accounts, healthy_workers=healthy_workers)
                     if self._attempt_tier_launch(tier_spec, eligible, now, report):
                         launched = True
+                        # Re-check router right after Colab allocation in case caller cancelled while allocating
+                        post_launch_cancelled = False
+                        try:
+                            post_fleet = self.router.get_fleet_status()
+                            post_launch_cancelled = bool(post_fleet.cancel_warming_requested and post_fleet.active_requests == 0 and post_fleet.recent_requests_5m == 0)
+                        except Exception:
+                            post_launch_cancelled = False
+                        if post_launch_cancelled and report.started:
+                            just_sid = str(report.started[-1].get("session_id") or "")
+                            just_rt = self.runtimes.get(just_sid)
+                            if just_rt is not None:
+                                just_acct = self._accounts_by_id.get(just_rt.account_id)
+                                if True if (just_acct is None or self.cfg.dry_run) else self.executor.stop_runtime(just_acct, just_sid):
+                                    self.runtimes.pop(just_sid, None)
+                                    report.stopped_idle.append(just_sid)
+                                    if not self.cfg.dry_run:
+                                        try:
+                                            self.router.reclaim_worker(just_rt.node_id, reason="activation_cancelled_during_alloc")
+                                        except Exception:
+                                            pass
+                            self._boot_stage = "idle"
+                            self._boot_started_at = None
+                            self._boot_tier = None
+                            break
                         self._boot_stage = "bootstrapping_runtime"
                         self._boot_tier = tier_spec.tier_id
                         break
