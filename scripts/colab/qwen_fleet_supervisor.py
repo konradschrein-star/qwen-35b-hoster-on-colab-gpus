@@ -1039,6 +1039,7 @@ class QwenFleetSupervisor:
                     )
                     return True
                 clean = redact_credentials(msg)
+                logger.warning("Tier '%s' launch failed on '%s': %s", tier_spec.tier_id, acct.account_id, clean)
                 failures += 1
                 if TRANSIENT_CAPACITY_RE.search(clean) and not HARD_AUTH_ERR_RE.search(clean):
                     capacity_503_failures += 1
@@ -1289,6 +1290,7 @@ class QwenFleetSupervisor:
                     dead_reasons[rt.node_id] = f"startup_heartbeat_timeout:{age_s:.0f}s"
 
             for node_id, reason in dead_reasons.items():
+                logger.warning("Reclaiming worker '%s': %s", node_id, reason)
                 if not self.cfg.dry_run:
                     try:
                         self.router.reclaim_worker(node_id, reason=reason)
