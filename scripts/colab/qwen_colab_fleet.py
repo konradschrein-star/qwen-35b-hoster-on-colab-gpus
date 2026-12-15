@@ -455,7 +455,8 @@ class QwenColabFleetManager:
             res = self.runner(cmd, timeout)
         if check and res.returncode != 0:
             detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
-            raise RuntimeError(f"colab {' '.join(args[:2])} failed ({res.returncode}): {detail[:600]}")
+            tail = " ".join(detail[-1200:].split())
+            raise RuntimeError(f"colab {' '.join(args[:2])} failed ({res.returncode}): {tail}")
         return res
 
     def get_usage(self) -> Dict[str, Any]:

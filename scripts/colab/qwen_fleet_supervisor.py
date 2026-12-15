@@ -546,7 +546,8 @@ class SubprocessColabExecutor:
             res = mgr.start_session(spec, reuse_existing=False, rollback_on_failure=True)
             return True, redact_credentials(str(res.get("launch_output") or "bootstrapped").strip()[:240])
         except Exception as exc:
-            return False, redact_credentials(f"start_session_failed: {exc}")[:300]
+            msg = " ".join(redact_credentials(str(exc)).split())
+            return False, f"start_session_failed: {msg[-400:]}"
 
     def stop_runtime(self, account: ColabAccountProfile, session_id: str) -> bool:
         try:
