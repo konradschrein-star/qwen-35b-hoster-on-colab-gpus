@@ -451,7 +451,7 @@ def detect_qwen4_gpu_profile(
             moe_cache_mib=0,
             offload_ple_cpu=True,
             lazy_mode="auto",
-            enable_mtp=_resolve_mtp(True),
+            enable_mtp=_resolve_mtp(False),
             vllm_supported=vllm_ok,
             vllm_kv_cache_dtype="nvfp4" if has_nvfp4_kv else "auto",
             vllm_indexer_kv_dtype="fp8" if has_nvfp4_kv else None,
@@ -513,7 +513,7 @@ def detect_qwen4_gpu_profile(
             moe_cache_mib=2048 if ncmoe > 0 else 0,
             offload_ple_cpu=True,
             lazy_mode="auto",
-            enable_mtp=_resolve_mtp(True),
+            enable_mtp=_resolve_mtp(False),
             vllm_supported=False,
         )
 
@@ -526,7 +526,7 @@ def detect_qwen4_gpu_profile(
             ctx = 65536
             parallel = 2
             lazy_mode = "auto"
-            default_mtp = True
+            default_mtp = False
         elif eff_vram >= 23.5:
             tier_id = "l4_24gb"
             ncmoe = 12
