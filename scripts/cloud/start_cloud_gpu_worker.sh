@@ -36,14 +36,15 @@ export QWEN_QUANT="${QWEN_QUANT:-auto}"
 export QWEN_MODEL_DIR="${QWEN_MODEL_DIR:-/workspace/models}"
 export LOCAL_MODELS_DIR="${QWEN_MODEL_DIR}"
 export QWEN_API_KEY="${QWEN_API_KEY:-qwen4_cloud_$(tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 24)}"
-export ENABLE_CLOUDFLARED="${ENABLE_CLOUDFLARED:-0}"
+export ENABLE_CLOUDFLARED="${ENABLE_CLOUDFLARED:-1}"
+export QWEN_TUNNEL_MODE="${QWEN_TUNNEL_MODE:-reverse_ws}"
 export IDLE_UNASSIGN_SECONDS="${IDLE_UNASSIGN_SECONDS:-0}"
 export MAX_SESSION_TTL_SECONDS="${MAX_SESSION_TTL_SECONDS:-0}"
 export UNHEALTHY_UNASSIGN_SECONDS="${UNHEALTHY_UNASSIGN_SECONDS:-0}"
 
 mkdir -p "${QWEN_MODEL_DIR}"
 echo "[cloud-worker] Starting Qwen4-35B-A3B-OBLITERATED dedicated worker '${QWEN_NODE_ID}' (provider=${QWEN_WORKER_PROVIDER})"
-echo "[cloud-worker] Connecting outbound via Reverse WS Tunnel to ${QWEN_ROUTER_URL}"
+echo "[cloud-worker] Connecting outbound via Reverse WS Tunnel to ${QWEN_ROUTER_URL} (mode=${QWEN_TUNNEL_MODE})"
 echo "[cloud-worker] Model cache dir: ${QWEN_MODEL_DIR}"
 
 exec bash "${REPO_ROOT}/scripts/colab/bootstrap_colab_qwen4_35b.sh" \
@@ -52,7 +53,6 @@ exec bash "${REPO_ROOT}/scripts/colab/bootstrap_colab_qwen4_35b.sh" \
   --engine "${QWEN_ENGINE}" \
   --quant "${QWEN_QUANT}" \
   --router-url "${QWEN_ROUTER_URL}" \
-  --no-cloudflared \
   --idle-unassign-seconds "${IDLE_UNASSIGN_SECONDS}" \
   --max-session-ttl-seconds "${MAX_SESSION_TTL_SECONDS}" \
   --unhealthy-unassign-seconds "${UNHEALTHY_UNASSIGN_SECONDS}"
