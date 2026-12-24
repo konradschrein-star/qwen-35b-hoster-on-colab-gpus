@@ -170,7 +170,7 @@ class RouterConfig:
     dev_no_auth: bool = False
     heartbeat_ttl_seconds: float = 75.0
     max_consecutive_failures: int = 3
-    request_timeout_seconds: float = 600.0
+    request_timeout_seconds: float = 1200.0
     connect_timeout_seconds: float = 15.0
     allow_private_worker_urls: bool = True
     hmac_skew_seconds: int = 300
@@ -983,17 +983,34 @@ def create_router_app(
                     resp_headers["Cache-Control"] = "no-cache"
                     resp_headers["X-Accel-Buffering"] = "no"
 
+                is_sse_stream = "text/event-stream" in content_type.lower()
+
                 async def _stream_ws_body(
                     _session: ReverseTunnelSession = session,
                     _req_id: str = req_id,
                     _q: asyncio.Queue[Dict[str, Any]] = q,
                     _node_id: str = node.node_id,
+                    _is_sse: bool = is_sse_stream,
                 ) -> AsyncIterator[bytes]:
                     stream_failed = False
                     finished = False
+                    wait_start = time.monotonic()
+                    sse_ka_interval = 20.0
                     try:
                         while True:
-                            item = await asyncio.wait_for(_q.get(), timeout=config.request_timeout_seconds)
+                            remaining = config.request_timeout_seconds - (time.monotonic() - wait_start)
+                            if remaining <= 0:
+                                raise asyncio.TimeoutError("Reverse tunnel stream exceeded request_timeout_seconds")
+                            step_timeout = min(remaining, sse_ka_interval) if _is_sse else remaining
+                            try:
+                                item = await asyncio.wait_for(_q.get(), timeout=step_timeout)
+                            except asyncio.TimeoutError:
+                                if _is_sse and (config.request_timeout_seconds - (time.monotonic() - wait_start)) > 0:
+                                    # Emit standard SSE comment keepalive during long prompt prefills so Cloudflare/Nginx/undici never drop silent streams
+                                    yield b": keepalive\n\n"
+                                    continue
+                                raise
+                            wait_start = time.monotonic()
                             itype = str(item.get("type") or "")
                             if itype == "http_res_chunk":
                                 data_b64 = str(item.get("data_b64") or "")

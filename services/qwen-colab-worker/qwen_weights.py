@@ -531,17 +531,17 @@ def detect_qwen4_gpu_profile(
             tier_id = "l4_24gb"
             ncmoe = 12
             moe_cache_mib = 2048
-            ctx = 65536
+            ctx = 131072
             parallel = 1
             lazy_mode = "on"
             default_mtp = False
         else:
             # Colab L4 reports 22.0-22.5 GiB VRAM and ~53 GiB host RAM.
-            # With 3:1 Gated DeltaNet + Q8_0 KV, 65K ctx takes only ~0.7 GiB VRAM, giving coding agents full 65K context.
+            # With 3:1 Gated DeltaNet + Q8_0 KV, 131K ctx takes only ~1.5 GiB VRAM, preventing coding-agent compaction overflows.
             tier_id = "l4_24gb"
             ncmoe = 16
             moe_cache_mib = 2048
-            ctx = 65536
+            ctx = 131072
             parallel = 1
             lazy_mode = "on"
             default_mtp = False
@@ -635,13 +635,13 @@ def detect_qwen4_gpu_profile(
         reason=(
             f"Experimental override (ALLOW_T4_EXPERIMENTAL=1) on {gpu_name} "
             f"(sm_{cc_major}{cc_minor}, {eff_vram:.1f} GiB VRAM): llama-server Q4_K_M + "
-            "PLE on CPU + ncmoe=34 + lazy mmap (ctx=65536)."
+            "PLE on CPU + ncmoe=24 + lazy mmap (ctx=131072)."
         ),
         engine="llama_cpp",
         quant="Q4_K_M",
-        ctx_size=65536,
+        ctx_size=131072,
         parallel=1,
-        ncmoe=34,
+        ncmoe=24,
         moe_cache_mib=1024,
         offload_ple_cpu=True,
         lazy_mode="on",

@@ -509,7 +509,7 @@ class ReverseWsTunnel:
         backoff = 1.0
         async with httpx.AsyncClient(
             trust_env=False,
-            timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=30.0),
+            timeout=httpx.Timeout(connect=15.0, read=1200.0, write=60.0, pool=30.0),
         ) as local_http:
             while not self._stop_event.is_set():
                 headers = self._auth_headers(ws_path)

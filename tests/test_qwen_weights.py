@@ -96,7 +96,8 @@ def test_gpu_profiles_cover_every_colab_tier() -> None:
     t4_high_ram = detect_qwen4_gpu_profile(gpu_name="Tesla T4", vram_gb=15.0, compute_capability=(7, 5), host_ram_gb=51.0, allow_t4_experimental=True)
     assert t4_high_ram["supported"] is True
     assert t4_high_ram["tier_id"] == "t4_experimental"
-    assert t4_high_ram["llama_cpp"]["ncmoe"] == 34
+    assert t4_high_ram["llama_cpp"]["ncmoe"] == 24
+    assert t4_high_ram["llama_cpp"]["ctx_size"] == 131072
 
 
 def test_step_down_llama_profile_escalates_ncmoe_and_cuts_ctx() -> None:
