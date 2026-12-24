@@ -31,6 +31,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -83,6 +84,9 @@ GPU_TIER_ALIASES: Dict[str, str] = {
     "A100": "A100-40GB",
     "L4": "L4-24GB",
     "L4-24GB": "L4-24GB",
+    "T4": "T4-HIGH-RAM",
+    "T4-15GB": "T4-HIGH-RAM",
+    "T4-HIGH-RAM": "T4-HIGH-RAM",
 }
 
 
@@ -101,6 +105,7 @@ GPU_TIER_SPECS: Dict[str, GpuTierSpec] = {
     "A100-80GB": GpuTierSpec("A100-80GB", "A100", True, 80, 11.8),
     "A100-40GB": GpuTierSpec("A100-40GB", "A100", False, 40, 5.4),
     "L4-24GB": GpuTierSpec("L4-24GB", "L4", False, 24, 2.0),
+    "T4-HIGH-RAM": GpuTierSpec("T4-HIGH-RAM", "T4", True, 15, 1.2),
 }
 
 COLAB_LS_LINE_RE = re.compile(r"^\s*\[(?P<session>[A-Za-z0-9._-]+)\]\s+(?P<detail>.+?)\s*$")
@@ -242,6 +247,7 @@ class SupervisorConfig:
     startup_grace_seconds: float = 600.0
     account_cooldown_seconds: float = 300.0
     tier_503_backoff_seconds: float = 600.0
+    kernel_keepalive_seconds: float = 480.0
     min_burst_hours: float = 0.25
     state_file: Path = DEFAULT_STATE_FILE
     colab_bin: str = ""
@@ -315,6 +321,7 @@ class ActiveRuntimeRecord:
     last_billed_at: float
     estimated_cu_burned: float = 0.0
     adopted_orphan: bool = False
+    last_keepalive_at: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -327,6 +334,7 @@ class ActiveRuntimeRecord:
             "last_billed_at": self.last_billed_at,
             "estimated_cu_burned": round(self.estimated_cu_burned, 4),
             "adopted_orphan": self.adopted_orphan,
+            "last_keepalive_at": self.last_keepalive_at,
         }
 
     @classmethod
@@ -342,6 +350,7 @@ class ActiveRuntimeRecord:
             last_billed_at=float(raw.get("last_billed_at") or raw.get("started_at") or now),
             estimated_cu_burned=float(raw.get("estimated_cu_burned") or 0.0),
             adopted_orphan=bool(raw.get("adopted_orphan", False)),
+            last_keepalive_at=float(raw.get("last_keepalive_at") or raw.get("started_at") or 0.0),
         )
 
 
@@ -556,6 +565,29 @@ class SubprocessColabExecutor:
         except Exception as exc:
             logger.warning("colab stop failed for %s/%s: %s", account.account_id, session_id, redact_credentials(str(exc)))
             return False
+
+    def keepalive_runtime(self, account: ColabAccountProfile, session_id: str) -> bool:
+        """Send a lightweight Jupyter kernel no-op exec to reset Colab's ~22m headless idle reaper."""
+        tmp_path: Optional[str] = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix="qwen4_ka_", suffix=".py")
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("1\n")
+            res = self._runner(
+                [self.colab_bin, "exec", "-s", session_id, "--timeout", "30", "-f", tmp_path],
+                35.0,
+                self._account_env(account),
+            )
+            return res.returncode == 0
+        except Exception as exc:
+            logger.debug("colab keepalive failed for %s/%s: %s", account.account_id, session_id, redact_credentials(str(exc)))
+            return False
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def get_active_assignments(self, account: ColabAccountProfile) -> Optional[int]:
         """Return total active Colab runtime assignments on this account (any workload)."""
@@ -1336,6 +1368,32 @@ class QwenFleetSupervisor:
                 active_demand=demand_signal,
             )
 
+            # 4b. Periodic Jupyter kernel keepalive to prevent Google Colab's ~22m headless idle drop
+            if (
+                not self.cfg.dry_run
+                and self.cfg.kernel_keepalive_seconds > 0
+                and hasattr(self.executor, "keepalive_runtime")
+            ):
+                for sid, rt in list(self.runtimes.items()):
+                    last_ka = max(rt.started_at, rt.last_keepalive_at)
+                    if (now - last_ka) < self.cfg.kernel_keepalive_seconds:
+                        continue
+                    acct = self._accounts_by_id.get(rt.account_id)
+                    if acct is None:
+                        continue
+                    try:
+                        ok_ka = bool(self.executor.keepalive_runtime(acct, sid))
+                        rt.last_keepalive_at = now
+                        if ok_ka:
+                            logger.info("Kernel keepalive OK for %s/%s", acct.account_id, sid)
+                        else:
+                            logger.warning("Kernel keepalive returned non-zero for %s/%s", acct.account_id, sid)
+                    except Exception as exc:
+                        rt.last_keepalive_at = now
+                        logger.warning(
+                            "Kernel keepalive error for %s/%s: %s", acct.account_id, sid, redact_credentials(str(exc))
+                        )
+
             # 5. Scale up across priority GPU tiers & multi-account OAuth pool
             healthy_workers = sum(1 for w in fleet.workers if w.healthy and w.is_active)
             needed = max(0, desired - len(self.runtimes))
@@ -1556,6 +1614,7 @@ def load_supervisor_config(path: Path) -> SupervisorConfig:
         startup_grace_seconds=float(raw.get("startup_grace_seconds", 600.0)),
         account_cooldown_seconds=float(raw.get("account_cooldown_seconds", 300.0)),
         tier_503_backoff_seconds=float(raw.get("tier_503_backoff_seconds", 600.0)),
+        kernel_keepalive_seconds=float(raw.get("kernel_keepalive_seconds", 480.0)),
         min_burst_hours=float(raw.get("min_burst_hours", 0.25)),
         state_file=Path(raw.get("state_file") or DEFAULT_STATE_FILE),
         colab_bin=str(raw.get("colab_bin") or os.environ.get("COLAB_CLI_BIN") or default_colab_bin()),

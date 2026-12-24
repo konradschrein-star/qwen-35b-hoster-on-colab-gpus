@@ -269,12 +269,12 @@ req = urllib.request.Request(
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=8",
     headers={"Accept": "application/vnd.github+json", "User-Agent": "qwen4-colab-bootstrap"},
 )
+releases = []
 try:
     with urllib.request.urlopen(req, timeout=20) as resp:
         releases = json.loads(resp.read().decode("utf-8"))
-except Exception as exc:
-    print(json.dumps({"error": str(exc)}))
-    sys.exit(0)
+except Exception:
+    releases = []
 
 # Prefer cuda-13.5 only if driver supports >= 13.5; otherwise prefer cuda-12.8.
 cuda_prefs = ["cuda-13.5", "cuda-12.8"] if driver_cuda >= 13.5 else ["cuda-12.8"]
@@ -293,6 +293,50 @@ for rel in releases:
                 "cudart_url": by_name.get(cudart_asset, "") if cudart_asset else "",
             }))
             sys.exit(0)
+
+# Fallback when api.github.com rate-limits shared Colab IPs (HTTP 403):
+# resolve /releases/latest redirect + /releases/expanded_assets/<tag> on github.com HTML.
+fallback_tags = []
+try:
+    latest_req = urllib.request.Request(
+        "https://github.com/ggml-org/llama.cpp/releases/latest",
+        headers={"User-Agent": "qwen4-colab-bootstrap"},
+    )
+    with urllib.request.urlopen(latest_req, timeout=15) as r:
+        final_url = r.geturl()
+    m_tag = re.search(r"/releases/tag/([^/?#]+)", final_url)
+    if m_tag:
+        fallback_tags.append(m_tag.group(1))
+except Exception:
+    pass
+if "b13678" not in fallback_tags:
+    fallback_tags.append("b13678")
+
+for tag in fallback_tags:
+    try:
+        exp_req = urllib.request.Request(
+            f"https://github.com/ggml-org/llama.cpp/releases/expanded_assets/{tag}",
+            headers={"User-Agent": "qwen4-colab-bootstrap"},
+        )
+        with urllib.request.urlopen(exp_req, timeout=20) as r:
+            html = r.read().decode("utf-8", errors="ignore")
+        hrefs = re.findall(r'href="(/ggml-org/llama\.cpp/releases/download/[^"]+\.tar\.gz)"', html)
+        by_name = {h.rsplit("/", 1)[-1]: f"https://github.com{h}" for h in hrefs}
+        for pref in cuda_prefs:
+            llama_asset = next((n for n in by_name if n.startswith("llama-") and f"ubuntu-{pref}-x64.tar.gz" in n), None)
+            cudart_asset = next((n for n in by_name if n.startswith("cudart-llama-") and f"ubuntu-{pref}-x64.tar.gz" in n), None)
+            if llama_asset:
+                print(json.dumps({
+                    "tag": tag,
+                    "driver_cuda": driver_cuda,
+                    "cuda_flavor": pref,
+                    "llama_url": by_name[llama_asset],
+                    "cudart_url": by_name.get(cudart_asset, "") if cudart_asset else "",
+                }))
+                sys.exit(0)
+    except Exception:
+        continue
+
 print(json.dumps({"error": "No matching Ubuntu CUDA binary release found"}))
 PY
 )"

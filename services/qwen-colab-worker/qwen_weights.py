@@ -635,11 +635,11 @@ def detect_qwen4_gpu_profile(
         reason=(
             f"Experimental override (ALLOW_T4_EXPERIMENTAL=1) on {gpu_name} "
             f"(sm_{cc_major}{cc_minor}, {eff_vram:.1f} GiB VRAM): llama-server Q4_K_M + "
-            "PLE on CPU + ncmoe=34 + lazy mmap (ctx=16384)."
+            "PLE on CPU + ncmoe=34 + lazy mmap (ctx=65536)."
         ),
         engine="llama_cpp",
         quant="Q4_K_M",
-        ctx_size=16384,
+        ctx_size=65536,
         parallel=1,
         ncmoe=34,
         moe_cache_mib=1024,
