@@ -422,3 +422,77 @@ def test_router_deactivate_cancels_warming_and_preserves_ready_node() -> None:
         assert r_deact_ready.json()["reason"] == "already_ready"
         assert r_deact_ready.json()["state"] == "ready"
 
+
+def test_router_reverse_ws_deferred_sse_keepalives_prevent_cf_524() -> None:
+    import base64
+    import threading
+    import time
+
+    worker_key = "ws-deferred-ka-key-123456"
+    now_ts = 1_770_000_000.0
+    cfg = RouterConfig(
+        worker_key=worker_key,
+        client_api_keys=("enterprise-key-1",),
+        heartbeat_ttl_seconds=60.0,
+        sse_first_byte_fastpath_seconds=0.1,
+        sse_keepalive_interval_seconds=0.1,
+        allow_private_worker_urls=False,
+    )
+    app = create_router_app(cfg, time_fn=lambda: now_ts)
+
+    with TestClient(app) as client:
+        ws_hdrs = _hmac_headers(worker_key, "GET", "/v1/internal/qwen/worker/tunnel", None, ts=int(now_ts))
+        ws_hdrs.pop("Content-Type", None)
+
+        with client.websocket_connect(
+            "/v1/internal/qwen/worker/tunnel?node_id=qwen4-slow-prefill", headers=ws_hdrs
+        ) as ws:
+            reg_body = {
+                "node_id": "qwen4-slow-prefill",
+                "tunnel_url": "reverse-ws://qwen4-slow-prefill",
+                "worker_api_key": "local-engine-secret",
+                "gpu_name": "Tesla T4",
+                "vram_total_gb": 15.0,
+                "tier_id": "t4_experimental",
+                "max_concurrency": 1,
+            }
+            raw_reg = json.dumps(reg_body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            hdrs_reg = _hmac_headers(worker_key, "POST", "/v1/internal/qwen/worker/register", reg_body, ts=int(now_ts))
+            assert client.post("/v1/internal/qwen/worker/register", content=raw_reg, headers=hdrs_reg).status_code == 200
+
+            def _slow_prefill_worker() -> None:
+                req = ws.receive_json()
+                assert req["type"] == "http_req"
+                req_id = req["req_id"]
+                # Simulate >fastpath prompt prefill before llama-server emits HTTP 200 headers
+                time.sleep(0.35)
+                ws.send_json(
+                    {
+                        "type": "http_res_start",
+                        "req_id": req_id,
+                        "status": 200,
+                        "headers": {"content-type": "text/event-stream; charset=utf-8"},
+                    }
+                )
+                c1 = b'data: {"choices":[{"delta":{"content":"AFTER_SLOW_PREFILL_OK"}}]}\n\n'
+                c2 = b"data: [DONE]\n\n"
+                ws.send_json({"type": "http_res_chunk", "req_id": req_id, "data_b64": base64.b64encode(c1).decode("ascii")})
+                ws.send_json({"type": "http_res_chunk", "req_id": req_id, "data_b64": base64.b64encode(c2).decode("ascii")})
+                ws.send_json({"type": "http_res_end", "req_id": req_id})
+
+            t = threading.Thread(target=_slow_prefill_worker, daemon=True)
+            t.start()
+
+            r_sse = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer enterprise-key-1"},
+                json={"model": "qwen4-35b-obliterated", "stream": True, "messages": [{"role": "user", "content": "big prompt"}]},
+            )
+            t.join(timeout=5.0)
+            assert r_sse.status_code == 200
+            assert "text/event-stream" in r_sse.headers["content-type"]
+            assert r_sse.text.count(": keepalive") >= 2
+            assert "AFTER_SLOW_PREFILL_OK" in r_sse.text
+            assert "data: [DONE]" in r_sse.text
+
+

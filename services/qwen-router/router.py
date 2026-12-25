@@ -172,6 +172,8 @@ class RouterConfig:
     max_consecutive_failures: int = 3
     request_timeout_seconds: float = 1200.0
     connect_timeout_seconds: float = 15.0
+    sse_first_byte_fastpath_seconds: float = 5.0
+    sse_keepalive_interval_seconds: float = 15.0
     allow_private_worker_urls: bool = True
     hmac_skew_seconds: int = 300
     require_explicit_activation: bool = False
@@ -903,6 +905,13 @@ def create_router_app(
         if initial_candidates or not config.require_explicit_activation:
             reg.record_client_request_arrival()
         body_bytes = await request.body()
+        wants_stream = False
+        try:
+            parsed_req = json.loads(body_bytes)
+            if isinstance(parsed_req, dict):
+                wants_stream = bool(parsed_req.get("stream"))
+        except Exception:
+            wants_stream = False
 
         client: httpx.AsyncClient = app.state.http_client
         excluded: Set[str] = set()
@@ -939,6 +948,13 @@ def create_router_app(
 
                 req_id = uuid.uuid4().hex
                 q = session.open_request(req_id)
+                fastpath_timeout = (
+                    min(config.request_timeout_seconds, max(0.05, float(config.sse_first_byte_fastpath_seconds)))
+                    if wants_stream
+                    else config.request_timeout_seconds
+                )
+                deferred_sse_start = False
+                first_msg: Optional[Dict[str, Any]] = None
                 try:
                     await session.send_json(
                         {
@@ -950,7 +966,19 @@ def create_router_app(
                             "body_b64": base64.b64encode(body_bytes).decode("ascii"),
                         }
                     )
-                    first_msg = await asyncio.wait_for(q.get(), timeout=config.request_timeout_seconds)
+                    first_msg = await asyncio.wait_for(q.get(), timeout=fastpath_timeout)
+                except asyncio.TimeoutError:
+                    if wants_stream:
+                        # Worker is actively prefilling, queuing, or paging cold mmap.
+                        # Return 200 text/event-stream immediately and emit SSE keepalives
+                        # so Cloudflare's 120s origin-response timeout (524) can never fire.
+                        deferred_sse_start = True
+                    else:
+                        session.close_request(req_id)
+                        reg.release_node(node.node_id, failed=True)
+                        last_error = f"Colab node {node.node_id} reverse tunnel timed out waiting for headers"
+                        logger.warning("%s; attempting failover...", last_error)
+                        continue
                 except Exception as exc:
                     session.close_request(req_id)
                     reg.release_node(node.node_id, failed=True)
@@ -958,6 +986,145 @@ def create_router_app(
                     logger.warning("%s; attempting failover...", last_error)
                     continue
 
+                if deferred_sse_start:
+                    resp_headers = {
+                        "X-Qwen-Colab-Node": node.node_id,
+                        "X-Qwen-Colab-Tier": node.tier_id,
+                        "Cache-Control": "no-cache",
+                        "X-Accel-Buffering": "no",
+                    }
+                    is_anthropic_path = upstream_path.rstrip("/").endswith("/messages")
+
+                    def _format_sse_error(err_status: int, err_msg: str) -> bytes:
+                        clean_msg = (err_msg or f"Upstream error (HTTP {err_status})").strip()[:1000]
+                        if is_anthropic_path:
+                            payload = {
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error" if err_status == 400 else "api_error",
+                                    "message": clean_msg,
+                                },
+                            }
+                            return f"event: error\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n".encode("utf-8")
+                        payload = {
+                            "error": {
+                                "message": clean_msg,
+                                "type": "invalid_request_error" if err_status == 400 else "server_error",
+                                "code": err_status,
+                            }
+                        }
+                        return f"data: {json.dumps(payload, separators=(',', ':'))}\n\ndata: [DONE]\n\n".encode("utf-8")
+
+                    async def _stream_ws_body_deferred(
+                        _session: ReverseTunnelSession = session,
+                        _req_id: str = req_id,
+                        _q: asyncio.Queue[Dict[str, Any]] = q,
+                        _node_id: str = node.node_id,
+                    ) -> AsyncIterator[bytes]:
+                        stream_failed = False
+                        finished = False
+                        wait_start = time.monotonic()
+                        sse_ka_interval = max(0.05, float(config.sse_keepalive_interval_seconds))
+                        try:
+                            # Immediately flush a keepalive comment so Cloudflare/Nginx see response bytes <120s
+                            yield b": keepalive\n\n"
+                            start_msg: Optional[Dict[str, Any]] = None
+                            while start_msg is None:
+                                remaining = config.request_timeout_seconds - (time.monotonic() - wait_start)
+                                if remaining <= 0:
+                                    raise asyncio.TimeoutError("Reverse tunnel prefill exceeded request_timeout_seconds")
+                                step_timeout = min(remaining, sse_ka_interval)
+                                try:
+                                    start_msg = await asyncio.wait_for(_q.get(), timeout=step_timeout)
+                                except asyncio.TimeoutError:
+                                    if (config.request_timeout_seconds - (time.monotonic() - wait_start)) > 0:
+                                        yield b": keepalive\n\n"
+                                        continue
+                                    raise
+
+                            if start_msg.get("type") != "http_res_start":
+                                stream_failed = True
+                                err_txt = str(start_msg.get("error") or start_msg.get("type") or "worker tunnel error")
+                                logger.warning("Deferred SSE start failed from node %s: %s", _node_id, err_txt)
+                                yield _format_sse_error(502, err_txt)
+                                finished = True
+                                return
+
+                            up_status = int(start_msg.get("status") or 200)
+                            if up_status >= 400:
+                                err_chunks: List[bytes] = []
+                                err_bytes = 0
+                                while err_bytes < 65536:
+                                    try:
+                                        item = await asyncio.wait_for(_q.get(), timeout=5.0)
+                                    except asyncio.TimeoutError:
+                                        break
+                                    itype = str(item.get("type") or "")
+                                    if itype == "http_res_chunk":
+                                        raw_chunk = base64.b64decode(str(item.get("data_b64") or ""))
+                                        err_chunks.append(raw_chunk)
+                                        err_bytes += len(raw_chunk)
+                                    elif itype in ("http_res_end", "http_res_err"):
+                                        break
+                                err_text = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+                                if up_status >= 500:
+                                    stream_failed = True
+                                yield _format_sse_error(up_status, err_text or f"Upstream returned HTTP {up_status}")
+                                finished = True
+                                return
+
+                            wait_start = time.monotonic()
+                            while True:
+                                remaining = config.request_timeout_seconds - (time.monotonic() - wait_start)
+                                if remaining <= 0:
+                                    raise asyncio.TimeoutError("Reverse tunnel stream exceeded request_timeout_seconds")
+                                step_timeout = min(remaining, sse_ka_interval)
+                                try:
+                                    item = await asyncio.wait_for(_q.get(), timeout=step_timeout)
+                                except asyncio.TimeoutError:
+                                    if (config.request_timeout_seconds - (time.monotonic() - wait_start)) > 0:
+                                        yield b": keepalive\n\n"
+                                        continue
+                                    raise
+                                wait_start = time.monotonic()
+                                itype = str(item.get("type") or "")
+                                if itype == "http_res_chunk":
+                                    data_b64 = str(item.get("data_b64") or "")
+                                    if data_b64:
+                                        yield base64.b64decode(data_b64)
+                                elif itype == "http_res_end":
+                                    finished = True
+                                    break
+                                elif itype == "http_res_err":
+                                    stream_failed = True
+                                    logger.warning(
+                                        "Reverse tunnel stream error from node %s: %s",
+                                        _node_id,
+                                        item.get("error"),
+                                    )
+                                    yield _format_sse_error(502, str(item.get("error") or "worker stream interrupted"))
+                                    break
+                        except Exception as exc:
+                            stream_failed = True
+                            logger.warning("Deferred SSE stream interrupted from node %s: %s", _node_id, exc)
+                            raise
+                        finally:
+                            _session.close_request(_req_id)
+                            if not finished and not _session.closed:
+                                try:
+                                    await _session.send_json({"type": "http_cancel", "req_id": _req_id})
+                                except Exception:
+                                    pass
+                            reg.release_node(_node_id, failed=stream_failed)
+
+                    return StreamingResponse(
+                        _stream_ws_body_deferred(),
+                        status_code=200,
+                        media_type="text/event-stream",
+                        headers=resp_headers,
+                    )
+
+                assert first_msg is not None
                 if first_msg.get("type") != "http_res_start":
                     session.close_request(req_id)
                     reg.release_node(node.node_id, failed=True)
@@ -995,7 +1162,7 @@ def create_router_app(
                     stream_failed = False
                     finished = False
                     wait_start = time.monotonic()
-                    sse_ka_interval = 20.0
+                    sse_ka_interval = max(0.05, float(config.sse_keepalive_interval_seconds))
                     try:
                         while True:
                             remaining = config.request_timeout_seconds - (time.monotonic() - wait_start)
