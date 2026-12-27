@@ -496,3 +496,147 @@ def test_router_reverse_ws_deferred_sse_keepalives_prevent_cf_524() -> None:
             assert "data: [DONE]" in r_sse.text
 
 
+def test_router_injects_anti_loop_sampling_defaults_for_openai_only() -> None:
+    worker_key = "anti-loop-worker-key-123456"
+    now_ts = 1_770_000_000.0
+    captured: List[tuple[str, str, dict]] = []
+
+    def mock_upstream_handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.url.host, request.url.path, json.loads(request.content.decode("utf-8"))))
+        if request.url.path == "/v1/messages":
+            return httpx.Response(200, json={"id": "msg_1", "content": [{"type": "text", "text": "OK"}]})
+        return httpx.Response(
+            200,
+            json={"id": "chatcmpl-1", "choices": [{"message": {"role": "assistant", "content": "OK"}}]},
+        )
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream_handler))
+    cfg = RouterConfig(
+        worker_key=worker_key,
+        client_api_keys=("client-key-1",),
+        heartbeat_ttl_seconds=60.0,
+        allow_private_worker_urls=True,
+    )
+    app = create_router_app(cfg, http_client=mock_client, time_fn=lambda: now_ts)
+
+    with TestClient(app) as client:
+        reg_llama = {
+            "node_id": "qwen4-llama-1",
+            "tunnel_url": "https://llama-node.trycloudflare.com",
+            "worker_api_key": "secret-llama",
+            "engine": "llama_cpp",
+            "vram_total_gb": 24.0,
+            "max_concurrency": 1,
+        }
+        raw = json.dumps(reg_llama, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        whdrs = _hmac_headers(worker_key, "POST", "/v1/internal/qwen/worker/register", reg_llama, ts=int(now_ts))
+        assert client.post("/v1/internal/qwen/worker/register", content=raw, headers=whdrs).status_code == 200
+
+        chdrs = {"Authorization": "Bearer client-key-1"}
+
+        # 1. Pi-style zero-protection request gets upgraded while preserving temperature/min_p
+        r1 = client.post(
+            "/v1/chat/completions",
+            headers=chdrs,
+            json={
+                "model": "qwen4-35b-obliterated",
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.7,
+                "min_p": 0.08,
+                "top_k": 0,
+                "presence_penalty": 0.0,
+            },
+        )
+        assert r1.status_code == 200
+        _, _, b1 = captured[-1]
+        assert b1["temperature"] == 0.7
+        assert b1["min_p"] == 0.08
+        assert b1["top_k"] == 20
+        assert b1["presence_penalty"] == 0.25
+        assert b1["repeat_penalty"] == 1.05
+        assert b1["repeat_last_n"] == 128
+        assert b1["dry_multiplier"] == 0.5
+        assert b1["dry_base"] == 1.75
+        assert b1["dry_allowed_length"] == 4
+        assert b1["dry_penalty_last_n"] == 2048
+
+        # 2. Explicit non-zero overrides are preserved untouched
+        r2 = client.post(
+            "/v1/chat/completions",
+            headers=chdrs,
+            json={
+                "model": "qwen4-35b-obliterated",
+                "messages": [{"role": "user", "content": "hi"}],
+                "top_k": 40,
+                "presence_penalty": 1.5,
+                "repeat_penalty": 1.12,
+                "dry_multiplier": 0.0,
+            },
+        )
+        assert r2.status_code == 200
+        _, _, b2 = captured[-1]
+        assert b2["top_k"] == 40
+        assert b2["presence_penalty"] == 1.5
+        assert b2["repeat_penalty"] == 1.12
+        assert b2["dry_multiplier"] == 0.0
+
+        # 3. Opt-out via disable_anti_loop strips the flag and forwards raw sampling
+        r3 = client.post(
+            "/v1/chat/completions",
+            headers=chdrs,
+            json={
+                "model": "qwen4-35b-obliterated",
+                "messages": [{"role": "user", "content": "hi"}],
+                "top_k": 0,
+                "presence_penalty": 0.0,
+                "disable_anti_loop": True,
+            },
+        )
+        assert r3.status_code == 200
+        _, _, b3 = captured[-1]
+        assert "disable_anti_loop" not in b3
+        assert b3["top_k"] == 0
+        assert b3["presence_penalty"] == 0.0
+        assert "dry_multiplier" not in b3
+
+        # 4. Anthropic /v1/messages is never mutated
+        r4 = client.post(
+            "/v1/messages",
+            headers=chdrs,
+            json={"model": "qwen4-35b-obliterated", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r4.status_code == 200
+        _, _, b4 = captured[-1]
+        assert "dry_multiplier" not in b4
+        assert "repeat_penalty" not in b4
+        assert "presence_penalty" not in b4
+
+        # 5. vLLM node gets repetition_penalty (not llama.cpp-only dry_* / repeat_penalty)
+        reg_vllm = {
+            "node_id": "qwen4-vllm-1",
+            "tunnel_url": "https://vllm-node.trycloudflare.com",
+            "worker_api_key": "secret-vllm",
+            "engine": "vllm",
+            "vram_total_gb": 96.0,
+            "max_concurrency": 4,
+        }
+        raw_v = json.dumps(reg_vllm, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        whdrs_v = _hmac_headers(worker_key, "POST", "/v1/internal/qwen/worker/register", reg_vllm, ts=int(now_ts))
+        assert client.post("/v1/internal/qwen/worker/register", content=raw_v, headers=whdrs_v).status_code == 200
+
+        r5 = client.post(
+            "/v1/chat/completions",
+            headers=chdrs,
+            json={"model": "qwen4-35b-obliterated", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r5.status_code == 200
+        host5, _, b5 = captured[-1]
+        assert host5 == "vllm-node.trycloudflare.com"
+        assert b5["repetition_penalty"] == 1.05
+        assert b5["presence_penalty"] == 0.25
+        assert b5["top_k"] == 20
+        assert "dry_multiplier" not in b5
+        assert "repeat_penalty" not in b5
+
+
+

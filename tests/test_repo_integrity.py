@@ -65,7 +65,9 @@ def test_qwen_agent_launcher_builders(tmp_path: Path) -> None:
     assert pi_cfg["api"] == "openai-completions"
     assert pi_cfg["baseUrl"] == "https://qwen.example.com/v1"
     assert pi_cfg["apiKey"] == "$QWEN_API_KEY"
-    assert pi_cfg["models"][0]["samplingParams"]["min_p"] == 0.08
+    assert pi_cfg["models"][0]["samplingParams"]["min_p"] == 0.05
+    assert pi_cfg["models"][0]["samplingParams"]["top_k"] == 20
+    assert pi_cfg["models"][0]["samplingParams"]["presence_penalty"] == 0.25
     assert pi_cfg["models"][0]["samplingParamsByThinkingLevel"]["off"]["presence_penalty"] == 1.5
 
     # Verify non-destructive merge preserves existing providers in models.json and opencode.json

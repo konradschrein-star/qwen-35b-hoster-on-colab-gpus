@@ -126,11 +126,11 @@ def build_pi_provider_entry(
                     "xhigh": "xhigh",
                 },
                 "samplingParams": {
-                    "temperature": 0.7,
+                    "temperature": 0.6,
                     "top_p": 0.95,
-                    "min_p": 0.08,
-                    "top_k": 0,
-                    "presence_penalty": 0.0,
+                    "min_p": 0.05,
+                    "top_k": 20,
+                    "presence_penalty": 0.25,
                 },
                 "samplingParamsByThinkingLevel": {
                     "off": {

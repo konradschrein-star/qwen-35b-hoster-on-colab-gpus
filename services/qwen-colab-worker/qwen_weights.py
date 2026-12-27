@@ -57,13 +57,22 @@ GGUF_MIN_BYTES: Dict[str, int] = {
 BF16_APPROX_GB = 111.93
 PLE_CPU_OVERRIDE = "per_layer_token_embd=CPU"
 
-# Recommended thinking-mode sampling defaults from OBLITERATUS/Qwen4-35B-A3B-OBLITERATED README.
+# Coding-agent anti-loop sampling defaults for Q4_K_M / Q8_0 OBLITERATUS/Qwen4-35B-A3B-OBLITERATED.
+# Pairs Qwen thinking-mode coding parameters with gentle presence/repeat penalties and code-safe
+# DRY sampling (allowed_length=4 keeps 2-3 token code idioms and JSON keys free while exponentially
+# suppressing multi-token phrase loops).
 RECOMMENDED_SAMPLING: Dict[str, Any] = {
-    "temp": 0.7,
+    "temp": 0.6,
     "top_p": 0.95,
-    "min_p": 0.08,
-    "top_k": 0,
-    "repeat_penalty": 1.0,
+    "min_p": 0.05,
+    "top_k": 20,
+    "repeat_penalty": 1.05,
+    "repeat_last_n": 128,
+    "presence_penalty": 0.25,
+    "dry_multiplier": 0.5,
+    "dry_base": 1.75,
+    "dry_allowed_length": 4,
+    "dry_penalty_last_n": 2048,
 }
 
 COPY_BUFFER_BYTES = 8 * 1024 * 1024  # 8 MiB chunks for Drive FUSE throughput
@@ -1035,15 +1044,27 @@ def build_llama_server_cmd(
         str(lc.get("reasoning_format", "deepseek")),
         "--metrics",
         "--temp",
-        str(sampling.get("temp", 0.7)),
+        str(sampling.get("temp", 0.6)),
         "--top-p",
         str(sampling.get("top_p", 0.95)),
         "--min-p",
-        str(sampling.get("min_p", 0.08)),
+        str(sampling.get("min_p", 0.05)),
         "--top-k",
-        str(sampling.get("top_k", 0)),
+        str(sampling.get("top_k", 20)),
         "--repeat-penalty",
-        str(sampling.get("repeat_penalty", 1.0)),
+        str(sampling.get("repeat_penalty", 1.05)),
+        "--repeat-last-n",
+        str(sampling.get("repeat_last_n", 128)),
+        "--presence-penalty",
+        str(sampling.get("presence_penalty", 0.25)),
+        "--dry-multiplier",
+        str(sampling.get("dry_multiplier", 0.5)),
+        "--dry-base",
+        str(sampling.get("dry_base", 1.75)),
+        "--dry-allowed-length",
+        str(sampling.get("dry_allowed_length", 4)),
+        "--dry-penalty-last-n",
+        str(sampling.get("dry_penalty_last_n", 2048)),
     ]
 
     if lc.get("offload_ple_cpu", True):

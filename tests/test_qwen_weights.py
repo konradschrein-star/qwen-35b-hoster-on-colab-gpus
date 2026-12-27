@@ -237,7 +237,16 @@ def test_engine_command_builders_emit_exact_verified_flags_and_zero_secrets() ->
     assert "--flash-attn" in cmd and "on" in cmd
     assert "--jinja" in cmd
     assert "--reasoning-format" in cmd and "deepseek" in cmd
-    assert "--min-p" in cmd and "0.08" in cmd
+    assert "--temp" in cmd and "0.6" in cmd
+    assert "--min-p" in cmd and "0.05" in cmd
+    assert "--top-k" in cmd and "20" in cmd
+    assert "--repeat-penalty" in cmd and "1.05" in cmd
+    assert "--repeat-last-n" in cmd and "128" in cmd
+    assert "--presence-penalty" in cmd and "0.25" in cmd
+    assert "--dry-multiplier" in cmd and "0.5" in cmd
+    assert "--dry-base" in cmd and "1.75" in cmd
+    assert "--dry-allowed-length" in cmd and "4" in cmd
+    assert "--dry-penalty-last-n" in cmd and "2048" in cmd
     assert "--api-key" not in cmd  # API key passed strictly via LLAMA_API_KEY env var
 
     g4_vllm = detect_qwen4_gpu_profile(

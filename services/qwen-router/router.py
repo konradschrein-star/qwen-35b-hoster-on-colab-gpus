@@ -49,6 +49,104 @@ DEFAULT_ALIASES = (
     "qwen4-35b",
 )
 
+# Code- and tool-calling-safe anti-loop defaults applied to OpenAI completion requests when
+# callers omit repetition guards or send disabled zero values (e.g., presence_penalty=0, top_k=0).
+ANTI_LOOP_SAMPLING_DEFAULTS: Dict[str, Any] = {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "min_p": 0.05,
+    "top_k": 20,
+    "presence_penalty": 0.25,
+    "repeat_penalty": 1.05,
+    "repeat_last_n": 128,
+    "dry_multiplier": 0.5,
+    "dry_base": 1.75,
+    "dry_allowed_length": 4,
+    "dry_penalty_last_n": 2048,
+}
+
+
+def _is_numeric(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _apply_anti_loop_sampling_defaults(
+    body_bytes: bytes,
+    upstream_path: str,
+    config: "RouterConfig",
+    *,
+    engine: str = "llama_cpp",
+) -> bytes:
+    """Inject code-safe anti-loop sampling defaults on OpenAI endpoints without breaking callers.
+
+    - Only touches `/v1/chat/completions` and `/v1/completions` (Anthropic `/v1/messages` untouched).
+    - Supports explicit per-request opt-out via `"disable_anti_loop": true` (stripped before forward).
+    - Upgrades missing or zero-protection fields (`presence_penalty <= 0`, `top_k == 0`,
+      `repeat_penalty == 1.0`, missing `dry_*`) while preserving intentional caller overrides.
+    """
+    if not config.enable_anti_loop_defaults:
+        return body_bytes
+    if upstream_path.rstrip("/") not in ("/v1/chat/completions", "/v1/completions"):
+        return body_bytes
+    try:
+        payload = json.loads(body_bytes)
+    except Exception:
+        return body_bytes
+    if not isinstance(payload, dict):
+        return body_bytes
+
+    had_opt_out = "disable_anti_loop" in payload
+    opt_out = bool(payload.pop("disable_anti_loop", False))
+    if opt_out:
+        return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    changed = had_opt_out
+
+    def _set_if_missing(key: str, default_val: Any) -> None:
+        nonlocal changed
+        if key not in payload or payload[key] is None:
+            payload[key] = default_val
+            changed = True
+
+    _set_if_missing("temperature", ANTI_LOOP_SAMPLING_DEFAULTS["temperature"])
+    _set_if_missing("top_p", ANTI_LOOP_SAMPLING_DEFAULTS["top_p"])
+    _set_if_missing("min_p", ANTI_LOOP_SAMPLING_DEFAULTS["min_p"])
+
+    top_k_val = payload.get("top_k")
+    if top_k_val is None or (_is_numeric(top_k_val) and float(top_k_val) == 0.0):
+        payload["top_k"] = ANTI_LOOP_SAMPLING_DEFAULTS["top_k"]
+        changed = True
+
+    pres_val = payload.get("presence_penalty")
+    if pres_val is None or (_is_numeric(pres_val) and float(pres_val) <= 0.0):
+        payload["presence_penalty"] = ANTI_LOOP_SAMPLING_DEFAULTS["presence_penalty"]
+        changed = True
+
+    if engine == "vllm":
+        rep_val = payload.get("repetition_penalty")
+        if rep_val is None or (_is_numeric(rep_val) and float(rep_val) == 1.0):
+            payload["repetition_penalty"] = ANTI_LOOP_SAMPLING_DEFAULTS["repeat_penalty"]
+            changed = True
+    else:
+        rep_val = payload.get("repeat_penalty")
+        if rep_val is None or (_is_numeric(rep_val) and float(rep_val) == 1.0):
+            payload["repeat_penalty"] = ANTI_LOOP_SAMPLING_DEFAULTS["repeat_penalty"]
+            changed = True
+
+        rep_last_n = payload.get("repeat_last_n")
+        if rep_last_n is None or (_is_numeric(rep_last_n) and int(rep_last_n) == 0):
+            payload["repeat_last_n"] = ANTI_LOOP_SAMPLING_DEFAULTS["repeat_last_n"]
+            changed = True
+
+        _set_if_missing("dry_multiplier", ANTI_LOOP_SAMPLING_DEFAULTS["dry_multiplier"])
+        _set_if_missing("dry_base", ANTI_LOOP_SAMPLING_DEFAULTS["dry_base"])
+        _set_if_missing("dry_allowed_length", ANTI_LOOP_SAMPLING_DEFAULTS["dry_allowed_length"])
+        _set_if_missing("dry_penalty_last_n", ANTI_LOOP_SAMPLING_DEFAULTS["dry_penalty_last_n"])
+
+    if not changed:
+        return body_bytes
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
 
 def compute_worker_hmac(
     worker_key: str,
@@ -178,6 +276,7 @@ class RouterConfig:
     hmac_skew_seconds: int = 300
     require_explicit_activation: bool = False
     activation_lease_seconds: float = 300.0
+    enable_anti_loop_defaults: bool = True
 
     @classmethod
     def from_env(cls) -> "RouterConfig":
@@ -187,6 +286,11 @@ class RouterConfig:
         allow_priv = os.environ.get("ALLOW_PRIVATE_WORKER_URLS", "1").strip().lower() in ("1", "true", "yes")
         require_act = os.environ.get("QWEN_REQUIRE_EXPLICIT_ACTIVATION", "0").strip().lower() in ("1", "true", "yes")
         act_lease = max(60.0, float(os.environ.get("QWEN_ACTIVATION_LEASE_SECONDS", "300")))
+        enable_anti_loop = os.environ.get("QWEN_ENABLE_ANTI_LOOP_DEFAULTS", "1").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         return cls(
             worker_key=worker_key,
             client_api_keys=client_keys,
@@ -195,6 +299,7 @@ class RouterConfig:
             allow_private_worker_urls=allow_priv,
             require_explicit_activation=require_act,
             activation_lease_seconds=act_lease,
+            enable_anti_loop_defaults=enable_anti_loop,
         )
 
 
@@ -925,6 +1030,12 @@ def create_router_app(
             node = candidates[0]
             excluded.add(node.node_id)
             reg.acquire_node(node.node_id)
+            node_body_bytes = _apply_anti_loop_sampling_defaults(
+                body_bytes,
+                upstream_path,
+                config,
+                engine=node.engine,
+            )
 
             fwd_headers: Dict[str, str] = {
                 "Content-Type": request.headers.get("content-type", "application/json"),
@@ -963,7 +1074,7 @@ def create_router_app(
                             "method": "POST",
                             "path": upstream_path,
                             "headers": fwd_headers,
-                            "body_b64": base64.b64encode(body_bytes).decode("ascii"),
+                            "body_b64": base64.b64encode(node_body_bytes).decode("ascii"),
                         }
                     )
                     first_msg = await asyncio.wait_for(q.get(), timeout=fastpath_timeout)
@@ -1216,7 +1327,7 @@ def create_router_app(
 
             target_url = f"{node.tunnel_url}{upstream_path}"
             try:
-                req = client.build_request("POST", target_url, headers=fwd_headers, content=body_bytes)
+                req = client.build_request("POST", target_url, headers=fwd_headers, content=node_body_bytes)
                 upstream_resp = await client.send(req, stream=True)
             except (httpx.HTTPError, OSError) as exc:
                 reg.release_node(node.node_id, failed=True)
