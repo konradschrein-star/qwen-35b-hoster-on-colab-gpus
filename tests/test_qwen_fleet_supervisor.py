@@ -375,6 +375,7 @@ def test_supervisor_immediately_stops_warming_runtime_on_cancel(tmp_path: Path) 
             router_url: str,
             worker_key: str,
             idle_shutdown_seconds: int,
+            max_session_ttl_seconds: int = 14400,
             engine: str,
             quant: str,
             model_id: str,
@@ -452,4 +453,35 @@ def test_supervisor_immediately_stops_warming_runtime_on_cancel(tmp_path: Path) 
     t2 = json.loads(telem_path.read_text(encoding="utf-8"))
     assert t2["boot_stage"] == "idle"
     assert t2["warming"] is False
+
+
+def test_supervisor_forwards_max_session_ttl_seconds_to_worker_spec(tmp_path: Path) -> None:
+    from qwen_fleet_supervisor import GPU_TIER_SPECS, SubprocessColabExecutor
+
+    captured_specs: List[Any] = []
+
+    class _FakeMgr:
+        def start_session(self, spec: Any, **_: Any) -> Dict[str, Any]:
+            captured_specs.append(spec)
+            return {"ok": True, "launch_output": "DAEMON_STARTED"}
+
+    acct = ColabAccountProfile("acct-ttl", tmp_path / "ttl", daily_cu_cap=400.0, max_concurrent_runtimes=1)
+    ex = SubprocessColabExecutor(colab_bin="colab", fleet_manager_factory=lambda _a: _FakeMgr())
+    ok, _ = ex.start_runtime(
+        acct,
+        "qwen4-ttl01",
+        GPU_TIER_SPECS["T4-HIGH-RAM"],
+        router_url="https://router.example.com",
+        worker_key="wk-123",
+        idle_shutdown_seconds=1800,
+        max_session_ttl_seconds=36000,
+        engine="llama_cpp",
+        quant="Q4_K_M",
+        model_id="OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+    )
+    assert ok is True
+    assert len(captured_specs) == 1
+    assert captured_specs[0].idle_unassign_seconds == 1800
+    assert captured_specs[0].max_session_ttl_seconds == 36000
+
 
