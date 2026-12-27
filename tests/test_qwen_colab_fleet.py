@@ -175,3 +175,34 @@ def test_proxy_verification_uses_ttl_cache_across_managers(tmp_path: Path) -> No
     now[0] += 301.0
     assert make_mgr().ensure_proxy_egress_verified() == "203.0.113.10"
     assert len(probe_calls) == 2  # re-verified after TTL expiry
+
+
+def test_remote_launch_script_is_non_blocking_for_supervisor_keepalives(tmp_path: Path) -> None:
+    exec_timeouts: List[float] = []
+
+    def fake_runner(cmd: List[str], timeout: float, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess[str]:
+        if len(cmd) > 1 and cmd[1] == "status":
+            return _cp(1, "", "not found")
+        if len(cmd) > 1 and cmd[1] == "new":
+            return _cp(0, "created")
+        if len(cmd) > 1 and cmd[1] == "upload":
+            return _cp(0, "uploaded")
+        if len(cmd) > 1 and cmd[1] == "exec":
+            exec_timeouts.append(timeout)
+            return _cp(0, "DAEMON_STARTED pid=42")
+        return _cp(0, "")
+
+    spec = QwenSessionSpec(session="qwen4-fast-01", gpu="T4", fallback_gpus=())
+    launch_src = QwenColabFleetManager._build_remote_launch_script(spec)
+    assert "--setup-only" not in launch_src
+    assert "subprocess.Popen" in launch_src
+
+    mgr = QwenColabFleetManager(
+        colab_bin="colab",
+        runner=fake_runner,
+        state_file=tmp_path / "fleet_state.json",
+    )
+    res = mgr.start_session(spec, reuse_existing=True)
+    assert res["ok"] is True
+    assert exec_timeouts and max(exec_timeouts) <= 220.0
+

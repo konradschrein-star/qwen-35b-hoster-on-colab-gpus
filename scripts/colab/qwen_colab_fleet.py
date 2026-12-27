@@ -596,7 +596,10 @@ class QwenColabFleetManager:
                 bundle_tmp.unlink(missing_ok=True)
 
             launch_code = self._build_remote_launch_script(spec)
-            launch_out = self.exec_python(spec.session, launch_code, timeout=1800.0)
+            # Launch script only extracts the tarball and spawns the detached bootstrap daemon,
+            # so keeping timeout <= 180s prevents a wedged Colab kernel from blocking supervisor
+            # keepalives (480s) on healthy sibling GPUs.
+            launch_out = self.exec_python(spec.session, launch_code, timeout=180.0)
 
             ready_payload: Dict[str, Any] = {}
             if spec.wait_ready:
@@ -687,15 +690,9 @@ class QwenColabFleetManager:
                     check=True,
                 )
 
-            # 1. Synchronous engine + environment setup
-            subprocess.run(
-                ["bash", str(bootstrap), "--setup-only", "--engine", {spec.engine!r}, "--quant", {spec.quant!r}],
-                cwd=str(root),
-                env=env,
-                check=True,
-            )
-
-            # 2. Detached daemon (selective weights -> engine -> Cloudflare tunnel + router bridge)
+            # Launch detached daemon directly: bootstrap_colab_qwen4_35b.sh is fully idempotent
+            # and performs engine setup, selective weights, llama-server/vLLM, and router bridge
+            # without blocking `colab exec` (which would otherwise starve sibling GPU keepalives).
             cmd = [
                 "bash",
                 str(bootstrap),
